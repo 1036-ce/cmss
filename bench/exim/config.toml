@@ -1,0 +1,31 @@
+[bench]
+desc = "CMSS multi-instance exim SMTP experiment"
+instances = 3
+cmss_args = []
+afl_fuzz_args = ["-i","{input_dir}","-N","tcp://127.0.0.1/25","-P","SMTP","-D","100000","-t","2000","-m","none","-x","/opt/cmss/bench/exim/dictionary/smtp.dict"]
+target = "/opt/exim-builds/fuzz/source/src/build-Linux-x86_64/exim"
+target_args = ["-bdf","-d","-C","/opt/cmss-state/exim.conf","-oX","25","-oP","/opt/cmss-state/exim.pid"]
+workdir = "{run_dir}"
+startup_timeout_seconds = 120
+shutdown_timeout_seconds = 20
+stalled_timeout_seconds = 20
+
+[bench.env]
+AFL_NO_UI = "1"
+AFL_SKIP_CPUFREQ = "1"
+AFL_NO_AFFINITY = "1"
+AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES = "1"
+CMSS_BENCH_TARGET = "exim"
+
+[bench.coverage]
+desc = "Replay every unique structured queue sequence against the matching gcov build"
+target = "/opt/exim-builds/coverage/source/src/build-Linux-x86_64/exim"
+target_args = ["-bdf","-d","-C","/opt/cmss-state/exim.conf","-oX","25","-oP","/opt/cmss-state/exim.pid"]
+replayer = "/opt/cmss/target/release/aflnet-replay"
+replay_args = ["SMTP", "25", "100", "1000"]
+per_sample_timeout_seconds = 0
+sample_every = 5
+source_root = "/opt/exim-builds/coverage/source"
+
+[rebuild]
+desc = "Build current CMSS and checksum-locked local exim sources"

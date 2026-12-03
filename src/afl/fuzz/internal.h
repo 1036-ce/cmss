@@ -339,6 +339,7 @@ void setup_dirs_fds(void);
 void setup_stdio_file(void);
 u8 common_fuzz_stuff_orig(char** argv, u8* out_buf, u32 len);
 void slave_sync_seed_handler(const mss_message_t* receive_msg, char **argv);
+void cmss_process_messages(char **argv);
 u8 common_fuzz_stuff(char** argv, u8* out_buf, u32 len);
 u32 choose_block_len(u32 limit);
 u32 calculate_score(struct queue_entry* q);

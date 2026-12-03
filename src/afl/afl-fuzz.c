@@ -151,28 +151,8 @@ int main(int argc, char** argv) {
 
     log_info("slave %d into fuzzing loop...", client.sid);
     while (1) {
-      mss_message_t receive_msg;
-      if (cmss_client_try_fetch(&client, &receive_msg)) {
-        switch (receive_msg.cmd) {
-        case SEED_ENSURE: {
-          log_info("slave %d receive SEED_ENSURE from master",
-                   client.sid);
-          break;
-        }
-        case SYNC_SEED: {
-          log_info("slave %d receive SYNC_SEED from master", client.sid);
-          break;
-        }
-        default: {
-          log_warn("slave %d receive wrong cmd from master",
-                   client.sid);
-          break;
-        }
-			  }
-      }
-      else {
-        log_info("slave %d no msg", client.sid);
-      }
+      cmss_process_messages(use_argv);
+      if (stop_soon) break;
 
       u8 skipped_fuzz;
 
@@ -235,6 +215,9 @@ int main(int argc, char** argv) {
     while (1) {
 
       u8 skipped_fuzz;
+
+      cmss_process_messages(use_argv);
+      if (stop_soon) break;
 
       cull_queue();
 

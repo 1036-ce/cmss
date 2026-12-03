@@ -34,10 +34,34 @@ FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
 all: $(BINS) aliases test_build
 
 .PHONY: test-fuzz
-test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize
+test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync
 	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
 	$(OUT)/checks/test-cvg-race
 	$(OUT)/checks/test-cvg-finalize
+.PHONY: test-seed-sync
+test-seed-sync: $(OUT)/checks/test-seed-sync $(OUT)/checks/sync-server
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks format
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks context
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks outbound
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks dispatch
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks invalid
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks interrupted-read
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks stop
+$(OUT)/checks/test-seed-sync: tests/instrumentation/test-seed-sync.c $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LDLIBS) -Wl,--wrap=read
+$(OUT)/checks/sync-server: tests/instrumentation/sync-server.c $(OUT)/afl-gcc $(OUT)/afl-as aliases
+	@mkdir -p $(@D)
+	AFL_CC=$(CC) AFL_PATH=$(abspath $(LIB)) AFL_QUIET=1 $(OUT)/afl-gcc -O2 -g $< -o $@
+.PHONY: test-seed-propagation
+test-seed-propagation: $(OUT)/cmss $(OUT)/checks/sync-fuzzer $(OUT)/checks/sync-ipc $(OUT)/checks/sync-server
+	python3 tests/e2e/test_seed_sync.py --binaries $(OUT) $(SYNC_ARGS)
+$(OUT)/checks/sync-ipc: tests/instrumentation/sync-ipc.c $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ -pthread
+$(OUT)/checks/sync-fuzzer: $(OBJ)/src/afl/afl-fuzz.o $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE) $(OBJ)/tests/instrumentation/sync-scheduler.o
+	@mkdir -p $(@D)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS) -Wl,--wrap=fclose -Wl,--wrap=send
 $(OUT)/checks/test-fuzz-modules: tests/instrumentation/test-fuzz-modules.c $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)

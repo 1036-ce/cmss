@@ -141,10 +141,7 @@ u8 common_fuzz_stuff_orig(char** argv, u8* out_buf, u32 len) {
   if (is_interesting) {
     if (cmss_client_update_coverage(&client, virgin_bits)) {
       seed_info_t seed_info;
-      u8 *fname_replay = alloc_printf("%s/replayable-queue/%s", out_dir, basename(queue_top->fname));
-      seed_info_set_file_name(fname_replay, strlen(fname_replay), &seed_info);
-      ck_free(fname_replay);
-      /* seed_info_set_file_name(queue_top->fname, strlen(queue_top->fname), &seed_info); */
+      seed_info_set_file_name((char *)queue_top->fname, strlen((char *)queue_top->fname), &seed_info);
       cmss_client_send_seed(&client, &seed_info);
       log_info("slave %d: send SYNC_SEED to master, send_file_name: %s", client.sid, seed_info.seed_file_name);
     }
@@ -162,99 +159,9 @@ u8 common_fuzz_stuff_orig(char** argv, u8* out_buf, u32 len) {
 
 }
 
-void slave_sync_seed_handler(const mss_message_t* receive_msg, char **argv) {
-	seed_info_t seed_info;
-  memset(&seed_info, 0, sizeof(seed_info_t));
-	memcpy(&seed_info, receive_msg->data, receive_msg->len);
-
-  const char* seed_path = seed_info.seed_file_name;
-  log_info("slave %d: receive seed %s from master", client.sid, seed_path);
-  int fd = open(seed_path, O_RDONLY);
-  struct stat file_stat;
-  if (fstat(fd, &file_stat) == -1) {
-    log_error("slave %d: fstat error", client.sid);
-    exit(1);
-  }
-
-  /* Ignore zero-sized or oversized files. */
-
-  if (file_stat.st_size && file_stat.st_size <= MAX_FILE) {
-
-    u8  fault;
-    u8* mem = mmap(0, file_stat.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-
-    if (mem == MAP_FAILED) {
-      PFATAL("Unable to mmap '%s'", seed_path);
-    }
-
-    /* See what happens. We rely on save_if_interesting() to catch major
-       errors and save the test case. */
-    write_to_testcase(mem, file_stat.st_size);
-
-    region_t *regions;
-    u32 region_count;
-    regions = (*extract_requests)(mem, file_stat.st_size, &region_count);
-    kl_messages = construct_kl_messages((u8*)seed_path, regions, region_count);
-
-    fault = run_target(argv, exec_tmout);
-
-    if (stop_soon) {
-      return;
-    }
-    /* AFLNet: set this flag to enable request extractions while adding new seed to the queue */
-    corpus_read_or_sync = 2;
-    u8 is_interesting = save_if_interesting(argv, mem, file_stat.st_size, fault);
-    if (is_interesting) {
-      log_info("slave %d: save %s to local seed pool", client.sid, seed_path);
-    }
-    else {
-      log_info("slave %d: don't save %s to local seed pool", client.sid, seed_path);
-    }
-    queued_imported += is_interesting;
-
-    /* AFLNet delete the kl_messages */
-    ck_free(regions);
-    delete_kl_messages(kl_messages);
-
-    /* AFLNet: unset this flag to disable request extractions while adding new seed to the queue */
-    corpus_read_or_sync = 0;
-
-    munmap(mem, file_stat.st_size);
-    if (!(stage_cur++ % stats_update_freq)) {
-      show_stats();
-    }
-  }
-  close(fd);
-}
-
 u8 common_fuzz_stuff(char** argv, u8* out_buf, u32 len) {
-
-  // stash global variable `kl_messages`
-  klist_t(lms) *kl_messages_stash = kl_messages;
-
-  mss_message_t receive_msg;
-  while (cmss_client_try_fetch(&client, &receive_msg)) {
-    switch (receive_msg.cmd) {
-    case SEED_ENSURE: {
-      log_info("slave %d: receive SEED_ENSURE from master",
-               client.sid);
-      break;
-    }
-    case SYNC_SEED: {
-      log_info("slave %d: receive SYNC_SEED from master", client.sid);
-      slave_sync_seed_handler(&receive_msg, argv);
-      break;
-    }
-    default: {
-      log_warn("slave %d: receive wrong cmd from master",
-               client.sid);
-      break;
-    }
-    }
-  }
-
-  // restore global variable `kl_messages`
-  kl_messages = kl_messages_stash;
+  cmss_process_messages(argv);
+  if (stop_soon) return 1;
   return common_fuzz_stuff_orig(argv, out_buf, len);
 }
 

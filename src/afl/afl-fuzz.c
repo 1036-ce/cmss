@@ -122,7 +122,12 @@ int main(int argc, char** argv) {
   else
     use_argv = argv + optind;
 
+  /* A stop received during setup must not start a new execution chain. */
+  if (stop_soon) goto stop_fuzzing;
+
   perform_dry_run(use_argv);
+
+  if (stop_soon) goto stop_fuzzing;
 
   cull_queue();
 
@@ -288,24 +293,29 @@ int main(int argc, char** argv) {
     }
   }
 
+stop_fuzzing:
+
   if (queue_cur) show_stats();
 
-  /* If we stopped programmatically, we kill the forkserver and the current runner.
-     If we stopped manually, this is done by the signal handler. */
-  if (stop_soon == 2) {
-      if (child_pid > 0) kill(child_pid, SIGKILL);
-      if (forksrv_pid > 0) kill(forksrv_pid, SIGKILL);
-  }
+  /* The handler may have run before these processes existed. Always stop the
+     current execution chain before waiting, regardless of the stop source. */
+  if (child_pid > 0) kill(child_pid, SIGKILL);
+  if (forksrv_pid > 0) kill(forksrv_pid, SIGKILL);
   /* Now that we've killed the forkserver, we wait for it to be able to get rusage stats. */
-  if (waitpid(forksrv_pid, NULL, 0) <= 0) {
-    WARNF("error waitpid\n");
+  if (forksrv_pid > 0) {
+    pid_t waited;
+    do { waited = waitpid(forksrv_pid, NULL, 0); }
+    while (waited < 0 && errno == EINTR);
+    if (waited <= 0) WARNF("error waitpid\n");
   }
 
+  /* A normal stop during calibration needs the same final snapshot and
+     publication as a stop from either fuzzing loop. */
+  bitmap_changed = 1;
   write_bitmap();
+  cmss_client_finalize_coverage(&client, virgin_bits);
   write_stats_file(0, 0, 0);
   save_auto();
-
-stop_fuzzing:
 
   SAYF("" "" "\n\n+++ Testing aborted %s +++\n" "",
        stop_soon == 2 ? "programmatically" : "by user");

@@ -1,7 +1,13 @@
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 
 #include "cvg_map.h"
+
+/* Process-shared atomics must not fall back to process-local library locks. */
+_Static_assert(__atomic_always_lock_free(8, 0), "CMSS requires lock-free 64-bit atomics");
+_Static_assert(_Alignof(cvg_map_t) >= 8, "coverage words must be aligned");
+_Static_assert(CVG_MAP_SIZE % 8 == 0, "coverage map must contain complete words");
 
 void cvg_map_init(cvg_map_t* cvg_map) {
   memset(cvg_map->data, 0xff, CVG_MAP_SIZE);
@@ -35,8 +41,12 @@ void cvg_map_and_at(cvg_map_t* cvg_map, int pos, uint8_t val) {
 }
 
 void cvg_map_and_at64(cvg_map_t* cvg_map, int pos, uint64_t val) {
+  (void)cvg_map_fetch_and64(cvg_map, pos, val);
+}
+
+uint64_t cvg_map_fetch_and64(cvg_map_t* cvg_map, int pos, uint64_t val) {
   uint64_t *ptr = (uint64_t*)&(cvg_map->data[pos << 3]);
-  __atomic_and_fetch(ptr, val, __ATOMIC_RELAXED);
+  return __atomic_fetch_and(ptr, val, __ATOMIC_RELAXED);
 }
 
 void cvg_map_or_at(cvg_map_t* cvg_map, int pos, uint8_t val) {
@@ -48,11 +58,17 @@ void cvg_map_or_at64(cvg_map_t* cvg_map, int pos, uint64_t val) {
   __atomic_or_fetch(ptr, val, __ATOMIC_RELAXED);
 }
 
-void cvg_map_dump(cvg_map_t* cvg_map, const char* fname) {
+bool cvg_map_dump(cvg_map_t* cvg_map, const char* fname) {
   FILE *fp = fopen(fname, "w");
-  fwrite(cvg_map->data, sizeof(char), CVG_MAP_SIZE, fp);
-  // fprintf(fd, "%s", cvg_map->data);
-  fclose(fp);
+  if (!fp) return false;
+  bool written = fwrite(cvg_map->data, 1, CVG_MAP_SIZE, fp) == CVG_MAP_SIZE;
+  int error = written ? 0 : (errno ? errno : EIO);
+  if (fclose(fp) != 0 && !error) error = errno ? errno : EIO;
+  if (error) {
+    errno = error;
+    return false;
+  }
+  return true;
 }
 
 void cvg_map_dtor(cvg_map_t* cvg_map) {

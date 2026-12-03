@@ -51,3 +51,8 @@ bool cmss_client_update_coverage(cmss_client_t *c, const uint8_t *bits) {
 void cmss_client_send_seed(cmss_client_t *c, const seed_info_t *seed) {
   slave_send_seed_info(c->msg_que, c->sid, seed);
 }
+
+void cmss_client_finalize_coverage(cmss_client_t *c, const uint8_t *bits) {
+  slave_update_cvg_map(c->cvg_map, bits);
+  shared_data_publish_finalized(c->shada, c->sid, getpid());
+}

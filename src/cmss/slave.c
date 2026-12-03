@@ -37,23 +37,17 @@ void slave_send_seed_info(msg_queue_t *msg_que, int sid,
 }
 
 bool slave_update_cvg_map(cvg_map_t *cvg_map, const uint8_t *virgin_map) {
-  // sem_wait(&cvg_map->mutex);
-	const uint64_t *virgin = (const uint64_t *)virgin_map;
-
-	bool ret = false;
-	for (int i = 0; i < (CVG_MAP_SIZE >> 3); ++i) {
-		if (unlikely(~*virgin)) {
-			uint64_t current = cvg_map_get64(cvg_map, i);
-      uint64_t val = current & *virgin;
-      if (unlikely(val < current)) {
-        cvg_map_set64(cvg_map, i, val);
-        ret = true;
-      }
-		}
-		++virgin;
-	}
-  // sem_post(&cvg_map->mutex);
-	return ret;
+  bool ret = false;
+  for (int i = 0; i < (CVG_MAP_SIZE >> 3); ++i) {
+    /* The public byte-buffer interface does not require local alignment. */
+    uint64_t local;
+    memcpy(&local, virgin_map + i * sizeof(local), sizeof(local));
+    if (unlikely(local != UINT64_MAX)) {
+      uint64_t old = cvg_map_fetch_and64(cvg_map, i, local);
+      if (unlikely((old & local) != old)) ret = true;
+    }
+  }
+  return ret;
 }
 
 int get_sid(shared_data_t *shada) {

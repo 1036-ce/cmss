@@ -34,11 +34,40 @@ FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
 all: $(BINS) aliases test_build
 
 .PHONY: test-fuzz
-test-fuzz: $(OUT)/checks/test-fuzz-modules
+test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize
 	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
+	$(OUT)/checks/test-cvg-race
+	$(OUT)/checks/test-cvg-finalize
 $(OUT)/checks/test-fuzz-modules: tests/instrumentation/test-fuzz-modules.c $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)
+.PHONY: test-cvg-race
+test-cvg-race: $(OUT)/checks/test-cvg-race
+	$<
+$(OUT)/checks/test-cvg-race: tests/instrumentation/test-cvg-race.c $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread -Wl,--wrap=cvg_map_fetch_and64
+.PHONY: test-cvg-finalize
+test-cvg-finalize: $(OUT)/checks/test-cvg-finalize
+	$<
+$(OUT)/checks/test-cvg-finalize: tests/instrumentation/test-cvg-finalize.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
+.PHONY: test-master-shutdown
+test-master-shutdown: $(OUT)/cmss $(OUT)/checks/shutdown-client $(OUT)/checks/cmss-shutdown-faults
+	python3 tests/e2e/test_master_shutdown.py --binaries $(OUT) $(SHUTDOWN_ARGS)
+$(OUT)/checks/shutdown-client: tests/instrumentation/shutdown-client.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
+$(OUT)/checks/cmss-shutdown-faults: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(COMMON) $(OBJ)/tests/instrumentation/shutdown-syscalls.o
+	@mkdir -p $(@D)
+	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto -Wl,--wrap=fork -Wl,--wrap=waitpid
+.PHONY: test-coverage-scenarios
+test-coverage-scenarios: $(OUT)/cmss $(OUT)/afl-fuzz $(OUT)/checks/test-cvg-finalize $(OUT)/checks/cmss-shutdown-faults $(OUT)/checks/afl-fuzz-exit-faults
+	python3 tests/e2e/test_coverage_exit.py --binaries $(OUT) --phase all $(COVERAGE_ARGS)
+$(OUT)/checks/afl-fuzz-exit-faults: $(OBJ)/src/afl/afl-fuzz.o $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE) $(OBJ)/tests/instrumentation/coverage-exit-faults.o
+	@mkdir -p $(@D)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS) -Wl,--wrap=exit -Wl,--wrap=sigaction -Wl,--wrap=fork
 release:
 	$(MAKE) PROFILE=release all
 debug:

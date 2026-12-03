@@ -1,0 +1,33 @@
+/*
+  Copyright 2013 Google LLC All rights reserved.
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at:
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+*/
+
+#pragma once
+#include "args.h"
+#include "shm_info.h"
+#include "slave.h"
+typedef struct {
+  args_t args;
+  shm_info_t shm_info;
+  shared_data_t *shada;
+  int sid;
+  ring_buffer_t *ring_buf;
+  msg_queue_t *msg_que;
+  cvg_map_t *cvg_map;
+} cmss_client_t;
+void cmss_client_connect(cmss_client_t *);
+bool cmss_client_try_fetch(cmss_client_t *, mss_message_t *);
+bool cmss_client_update_coverage(cmss_client_t *, const uint8_t *);
+void cmss_client_send_seed(cmss_client_t *, const seed_info_t *);

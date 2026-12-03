@@ -1,171 +1,121 @@
-#
-# american fuzzy lop - makefile
-# -----------------------------
-#
-# Written and maintained by Michal Zalewski <lcamtuf@google.com>
-# 
-# Copyright 2013, 2014, 2015, 2016, 2017 Google LLC All rights reserved.
-# 
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at:
-# 
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-
-PROGNAME    = afl
-VERSION     = $(shell grep '^\#define VERSION ' config.h | cut -d '"' -f2)
-
-PREFIX     ?= /usr/local
-BIN_PATH    = $(PREFIX)/bin
-HELPER_PATH = $(PREFIX)/lib/afl
-DOC_PATH    = $(PREFIX)/share/doc/afl
-MISC_PATH   = $(PREFIX)/share/afl
-
-# PROGS intentionally omit afl-as, which gets installed elsewhere.
-
-PROGS       = afl-gcc afl-fuzz afl-replay aflnet-replay afl-showmap afl-tmin afl-gotcpu afl-analyze
-SH_PROGS    = afl-plot afl-cmin afl-whatsup
-
-CFLAGS     ?= -O3 -funroll-loops
-CFLAGS     += -Wall -D_FORTIFY_SOURCE=2 -g -Wno-pointer-sign -Wno-unused-result \
-	      -DAFL_PATH=\"$(HELPER_PATH)\" -DDOC_PATH=\"$(DOC_PATH)\" \
-	      -DBIN_PATH=\"$(BIN_PATH)\"
-
-CXXFLAGS ?= -g
-CXXLDFLAGS += -lcrypto
-
-ifneq "$(filter Linux GNU%,$(shell uname))" ""
-  LDFLAGS  += -ldl -lgvc -lcgraph -lm -lcap
+# CMSS: source-only tree; all generated files belong under target/.
+.DEFAULT_GOAL := all
+PROFILE ?= debug
+ifeq ($(filter $(PROFILE),debug release),)
+$(error PROFILE must be debug or release)
 endif
-
-ifeq "$(findstring clang, $(shell $(CC) --version 2>/dev/null))" ""
-  TEST_CC   = afl-gcc
-else
-  TEST_CC   = afl-clang
+ifeq ($(origin CC),default)
+CC := gcc-13
 endif
-
-COMM_HDR    = alloc-inl.h config.h debug.h types.h
-CMSS_HDR = args.h cmss_config.h message.h ring_buffer.h shm_info.h cmd.h msg_queue.h shared_data.h log.h seed_info.h cvg_map.h
-CMSS_OBJ = args.o message.o ring_buffer.o shm_info.o msg_queue.o shared_data.o log.o seed_info.o cvg_map.o
-
-all: test_x86 $(PROGS) cmss afl-as test_build all_done validate_cvgmap
-
-ifndef AFL_NO_X86
-
-test_x86:
-	@echo "[*] Checking for the ability to compile x86 code..."
-	@echo 'main() { __asm__("xorb %al, %al"); }' | $(CC) -w -x c - -o .test || ( echo; echo "Oops, looks like your compiler can't generate x86 code."; echo; echo "Don't panic! You can use the LLVM or QEMU mode, but see docs/INSTALL first."; echo "(To ignore this error, set AFL_NO_X86=1 and try again.)"; echo; exit 1 )
-	@rm -f .test
-	@echo "[+] Everything seems to be working, ready to compile."
-
-else
-
-test_x86:
-	@echo "[!] Note: skipping x86 compilation checks (AFL_NO_X86 set)."
-
+ifeq ($(origin CXX),default)
+CXX := g++-13
 endif
+PREFIX ?= /usr/local
+OUT := target/$(PROFILE)
+OBJ := $(OUT)/obj
+LIB := $(OUT)/lib/afl
+CPPFLAGS += -Isrc/common -Isrc/cmss -Isrc/aflnet -Isrc/afl -DAFL_PATH=\"$(PREFIX)/lib/afl\" -DDOC_PATH=\"$(PREFIX)/share/doc/afl\" -DBIN_PATH=\"$(PREFIX)/bin\"
+OPT_debug := -O0 -g
+OPT_release := -O3 -g -funroll-loops
+CFLAGS ?= $(OPT_$(PROFILE))
+CFLAGS += -Wall -Wno-pointer-sign -Wno-unused-result
+CXXFLAGS ?= $(OPT_$(PROFILE))
+CXXFLAGS += -std=c++17
+LDLIBS := -ldl -lgvc -lcgraph -lm -lcap
+COMMON_NAMES := args message ring_buffer shm_info msg_queue shared_data log seed_info cvg_map
+COMMON := $(addprefix $(OBJ)/src/cmss/,$(addsuffix .o,$(COMMON_NAMES)))
+NET := $(OBJ)/src/aflnet/aflnet.o
+SLAVE := $(OBJ)/src/cmss/slave.o
+TOOLS := afl-gcc afl-fuzz afl-replay aflnet-replay afl-showmap afl-tmin afl-gotcpu afl-analyze afl-as cmss worker validate_cvgmap
+SCRIPTS := afl-plot afl-cmin afl-whatsup
+BINS := $(addprefix $(OUT)/,$(TOOLS) $(SCRIPTS))
+FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
+.PHONY: all release debug clean distclean e2e test_build llvm libs qemu install FORCE $(TOOLS)
+all: $(BINS) aliases test_build
 
-afl-gcc: afl-gcc.c $(COMM_HDR) | test_x86
-	$(CC) $(CFLAGS) $@.c -o $@ $(LDFLAGS)
-	set -e; for i in afl-g++ afl-clang afl-clang++; do ln -sf afl-gcc $$i; done
-
-afl-as: afl-as.c afl-as.h $(COMM_HDR) | test_x86
-	$(CC) $(CFLAGS) $@.c -o $@ $(LDFLAGS)
-	ln -sf afl-as as
-
-cmss: cmss.cpp ${CMSS_OBJ} master.o ${CMSS_HDR} master.h | test_x86
-	$(CXX) ${CXXFLAGS} $@.cpp ${CMSS_OBJ} master.o -o $@ ${CXXLDFLAGS}
-
-validate_cvgmap: validate_cvgmap.c ${CMSS_OBJ} ${CMSS_HDR} | test_x86
-	${CC} ${CFLAGS} $@.c -o $@ $(LDFLAGS)
-
-# afl-fuzz: afl-fuzz.c $(COMM_HDR) aflnet.o aflnet.h args.o args.h | test_x86
-afl-fuzz: afl-fuzz.c $(COMM_HDR) aflnet.o aflnet.h $(CMSS_OBJ) slave.o $(CMSS_HDR) slave.h | test_x86
-	$(CC) $(CFLAGS) $@.c aflnet.o ${CMSS_OBJ} slave.o -o $@ $(LDFLAGS)
-
-afl-replay: afl-replay.c $(COMM_HDR) aflnet.o aflnet.h | test_x86
-	$(CC) $(CFLAGS) $@.c aflnet.o -o $@ $(LDFLAGS)
-
-aflnet-replay: aflnet-replay.c $(COMM_HDR) aflnet.o aflnet.h | test_x86
-	$(CC) $(CFLAGS) $@.c aflnet.o -o $@ $(LDFLAGS)
-
-afl-showmap: afl-showmap.c $(COMM_HDR) | test_x86
-	$(CC) $(CFLAGS) $@.c -o $@ $(LDFLAGS)
-
-afl-tmin: afl-tmin.c $(COMM_HDR) | test_x86
-	$(CC) $(CFLAGS) $@.c -o $@ $(LDFLAGS)
-
-afl-analyze: afl-analyze.c $(COMM_HDR) | test_x86
-	$(CC) $(CFLAGS) $@.c -o $@ $(LDFLAGS)
-
-afl-gotcpu: afl-gotcpu.c $(COMM_HDR) | test_x86
-	$(CC) $(CFLAGS) $@.c -o $@ $(LDFLAGS)
-
-ifndef AFL_NO_X86
-
-test_build: afl-gcc afl-as afl-showmap
-	@echo "[*] Testing the CC wrapper and instrumentation output..."
-	unset AFL_USE_ASAN AFL_USE_MSAN; AFL_QUIET=1 AFL_INST_RATIO=100 AFL_PATH=. ./$(TEST_CC) $(CFLAGS) test-instr.c -o test-instr $(LDFLAGS)
-	./afl-showmap -m none -q -o .test-instr0 ./test-instr < /dev/null
-	echo 1 | ./afl-showmap -m none -q -o .test-instr1 ./test-instr
-	@rm -f test-instr
-	@cmp -s .test-instr0 .test-instr1; DR="$$?"; rm -f .test-instr0 .test-instr1; if [ "$$DR" = "0" ]; then echo; echo "Oops, the instrumentation does not seem to be behaving correctly!"; echo; echo "Please ping <lcamtuf@google.com> to troubleshoot the issue."; echo; exit 1; fi
-	@echo "[+] All right, the instrumentation seems to be working!"
-
-else
-
-test_build: afl-gcc afl-as afl-showmap
-	@echo "[!] Note: skipping build tests (you may need to use LLVM or QEMU mode)."
-
-endif
-
-all_done: test_build
-	@if [ ! "`which clang 2>/dev/null`" = "" ]; then echo "[+] LLVM users: see llvm_mode/README.llvm for a faster alternative to afl-gcc."; fi
-	@echo "[+] All done! Be sure to review README - it's pretty short and useful."
-	@if [ "`uname`" = "Darwin" ]; then printf "\nWARNING: Fuzzing on MacOS X is slow because of the unusually high overhead of\nfork() on this OS. Consider using Linux or *BSD. You can also use VirtualBox\n(virtualbox.org) to put AFL inside a Linux or *BSD VM.\n\n"; fi
-	@! tty <&1 >/dev/null || printf "\033[0;30mNOTE: If you can read this, your terminal probably uses white background.\nThis will make the UI hard to read. See docs/status_screen.txt for advice.\033[0m\n" 2>/dev/null
-
-.NOTPARALLEL: clean
-
+.PHONY: test-fuzz
+test-fuzz: $(OUT)/checks/test-fuzz-modules
+	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
+$(OUT)/checks/test-fuzz-modules: tests/instrumentation/test-fuzz-modules.c $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)
+release:
+	$(MAKE) PROFILE=release all
+debug:
+	$(MAKE) PROFILE=debug all
+$(TOOLS): %: $(OUT)/%
+$(OBJ)/config: FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(CC)|$(CXX)|$(CPPFLAGS)|$(CFLAGS)|$(CXXFLAGS)|$(LDFLAGS)|$(LDLIBS)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
+$(OBJ)/%.o: %.c $(OBJ)/config
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+$(OBJ)/%.o: %.cpp $(OBJ)/config
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+$(OUT)/cmss: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(COMMON)
+	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto
+$(OUT)/afl-fuzz: $(OBJ)/src/afl/afl-fuzz.o $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+$(OUT)/worker: $(OBJ)/src/cmss/worker.o $(NET) $(COMMON) $(SLAVE)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+$(OUT)/afl-replay: $(OBJ)/src/afl/afl-replay.o $(NET)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+$(OUT)/aflnet-replay: $(OBJ)/src/afl/aflnet-replay.o $(NET)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+$(OUT)/validate_cvgmap: $(OBJ)/src/cmss/validate_cvgmap.o
+	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+SIMPLE := afl-gcc afl-as afl-showmap afl-tmin afl-gotcpu afl-analyze
+$(addprefix $(OUT)/,$(SIMPLE)): $(OUT)/%: $(OBJ)/src/afl/%.o
+	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+$(addprefix $(OUT)/,$(SCRIPTS)): $(OUT)/%: src/afl/scripts/%
+	@mkdir -p $(@D)
+	cp $< $@
+	chmod +x $@
+.PHONY: aliases
+aliases: $(OUT)/afl-gcc $(OUT)/afl-as
+	@mkdir -p $(LIB)
+	@for name in afl-g++ afl-clang afl-clang++; do ln -sfn afl-gcc $(OUT)/$$name; done
+	ln -sfn ../../afl-as $(LIB)/as
+	ln -sfn ../../afl-as $(LIB)/afl-as
+test_build: $(OUT)/afl-gcc $(OUT)/afl-as $(OUT)/afl-showmap aliases
+	@mkdir -p $(OUT)/checks
+	AFL_CC=$(CC) AFL_PATH=$(abspath $(LIB)) AFL_QUIET=1 $(OUT)/afl-gcc $(CPPFLAGS) $(CFLAGS) tests/instrumentation/test-instr.c -o $(OUT)/checks/test-instr
+	$(OUT)/afl-showmap -m none -q -o $(OUT)/checks/map0 $(OUT)/checks/test-instr < /dev/null
+	echo 1 | $(OUT)/afl-showmap -m none -q -o $(OUT)/checks/map1 $(OUT)/checks/test-instr
+	@! cmp -s $(OUT)/checks/map0 $(OUT)/checks/map1
+llvm: all
+	$(MAKE) -C src/instrumentation/llvm_mode PROFILE=$(PROFILE)
+libs:
+	$(MAKE) -C src/instrumentation/libdislocator PROFILE=$(PROFILE) CC=$(CC)
+	$(MAKE) -C src/instrumentation/libtokencap PROFILE=$(PROFILE) CC=$(CC)
+qemu: all
+	PROFILE=$(PROFILE) src/instrumentation/qemu_mode/build_qemu_support.sh
+e2e:
+	python3 tests/e2e/cmss.py $(E2E_ARGS)
+.PHONY: bench-list bench-check bench-all bench-test
+BENCH_DURATION ?= 60
+bench-list:
+	python3 cmss_bench.py list
+bench-check:
+	python3 cmss_bench.py preflight all $(BENCH_ARGS)
+bench-all:
+	python3 cmss_bench.py bench all $(BENCH_DURATION) $(BENCH_ARGS)
+bench-test:
+	python3 -m unittest discover -s bench/tests -v
 clean:
-	rm -f $(PROGS) cmss afl-as as afl-g++ afl-clang afl-clang++ *.o *~ a.out core core.[1-9][0-9]* *.stackdump test .test test-instr .test-instr0 .test-instr1 qemu_mode/qemu-2.10.0.tar.bz2 afl-qemu-trace
-	rm -rf out_dir qemu_mode/qemu-2.10.0
-	$(MAKE) -C llvm_mode clean
-	$(MAKE) -C libdislocator clean
-	$(MAKE) -C libtokencap clean
-
+	rm -rf target/debug target/release
+distclean:
+	rm -rf target
 install: all
-	mkdir -p -m 755 $${DESTDIR}$(BIN_PATH) $${DESTDIR}$(HELPER_PATH) $${DESTDIR}$(DOC_PATH) $${DESTDIR}$(MISC_PATH)
-	rm -f $${DESTDIR}$(BIN_PATH)/afl-plot.sh
-	install -m 755 $(PROGS) $(SH_PROGS) $${DESTDIR}$(BIN_PATH)
-	rm -f $${DESTDIR}$(BIN_PATH)/afl-as
-	if [ -f afl-qemu-trace ]; then install -m 755 afl-qemu-trace $${DESTDIR}$(BIN_PATH); fi
-ifndef AFL_TRACE_PC
-	if [ -f afl-clang-fast -a -f afl-llvm-pass.so -a -f afl-llvm-rt.o ]; then set -e; install -m 755 afl-clang-fast $${DESTDIR}$(BIN_PATH); ln -sf afl-clang-fast $${DESTDIR}$(BIN_PATH)/afl-clang-fast++; install -m 755 afl-llvm-pass.so afl-llvm-rt.o $${DESTDIR}$(HELPER_PATH); fi
-else
-	if [ -f afl-clang-fast -a -f afl-llvm-rt.o ]; then set -e; install -m 755 afl-clang-fast $${DESTDIR}$(BIN_PATH); ln -sf afl-clang-fast $${DESTDIR}$(BIN_PATH)/afl-clang-fast++; install -m 755 afl-llvm-rt.o $${DESTDIR}$(HELPER_PATH); fi
-endif
-	if [ -f afl-llvm-rt-32.o ]; then set -e; install -m 755 afl-llvm-rt-32.o $${DESTDIR}$(HELPER_PATH); fi
-	if [ -f afl-llvm-rt-64.o ]; then set -e; install -m 755 afl-llvm-rt-64.o $${DESTDIR}$(HELPER_PATH); fi
-	set -e; for i in afl-g++ afl-clang afl-clang++; do ln -sf afl-gcc $${DESTDIR}$(BIN_PATH)/$$i; done
-	install -m 755 afl-as $${DESTDIR}$(HELPER_PATH)
-	ln -sf afl-as $${DESTDIR}$(HELPER_PATH)/as
-	install -m 644 docs/README docs/ChangeLog docs/*.txt $${DESTDIR}$(DOC_PATH)
-	cp -r testcases/ $${DESTDIR}$(MISC_PATH)
-	cp -r dictionaries/ $${DESTDIR}$(MISC_PATH)
-
-publish: clean
-	test "`basename $$PWD`" = "AFL" || exit 1
-	test -f ~/www/afl/releases/$(PROGNAME)-$(VERSION).tgz; if [ "$$?" = "0" ]; then echo; echo "Change program version in config.h, mmkay?"; echo; exit 1; fi
-	cd ..; rm -rf $(PROGNAME)-$(VERSION); cp -pr $(PROGNAME) $(PROGNAME)-$(VERSION); \
-	  tar -cvz -f ~/www/afl/releases/$(PROGNAME)-$(VERSION).tgz $(PROGNAME)-$(VERSION)
-	chmod 644 ~/www/afl/releases/$(PROGNAME)-$(VERSION).tgz
-	( cd ~/www/afl/releases/; ln -s -f $(PROGNAME)-$(VERSION).tgz $(PROGNAME)-latest.tgz )
-	cat docs/README >~/www/afl/README.txt
-	cat docs/status_screen.txt >~/www/afl/status_screen.txt
-	cat docs/historical_notes.txt >~/www/afl/historical_notes.txt
-	cat docs/technical_details.txt >~/www/afl/technical_details.txt
-	cat docs/ChangeLog >~/www/afl/ChangeLog.txt
-	cat docs/QuickStartGuide.txt >~/www/afl/QuickStartGuide.txt
-	echo -n "$(VERSION)" >~/www/afl/version.txt
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/afl $(DESTDIR)$(PREFIX)/share/doc/afl $(DESTDIR)$(PREFIX)/share/afl
+	install -m 755 $(BINS) $(DESTDIR)$(PREFIX)/bin/
+	@for name in afl-g++ afl-clang afl-clang++; do ln -sfn afl-gcc $(DESTDIR)$(PREFIX)/bin/$$name; done
+	install -m 755 $(OUT)/afl-as $(DESTDIR)$(PREFIX)/lib/afl/
+	ln -sfn afl-as $(DESTDIR)$(PREFIX)/lib/afl/as
+	@for f in $(LIB)/*.so $(LIB)/*.o; do if [ -f "$$f" ]; then install -m 755 "$$f" $(DESTDIR)$(PREFIX)/lib/afl/; fi; done
+	@if [ -f $(OUT)/afl-clang-fast ]; then install -m 755 $(OUT)/afl-clang-fast $(DESTDIR)$(PREFIX)/bin/; ln -sfn afl-clang-fast $(DESTDIR)$(PREFIX)/bin/afl-clang-fast++; fi
+	cp -r docs/. $(DESTDIR)$(PREFIX)/share/doc/afl/
+	cp -r testcases dictionaries $(DESTDIR)$(PREFIX)/share/afl/
+-include $(shell find $(OBJ)/src -name '*.d' 2>/dev/null)

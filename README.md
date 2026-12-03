@@ -1,4 +1,15 @@
+# CMSS
+
+源码按 `src/cmss`、`src/afl`、`src/aflnet`、`src/common` 和 `src/instrumentation` 分组；构建及运行辅助脚本位于 [scripts/](scripts/README.md)。`make -j2` 输出 Debug 构建到 `target/debug/`，`make -j2 release` 输出 Release 构建到 `target/release/`；`make PROFILE=release llvm libs` 构建 LLVM 插桩工具及辅助库。
+
+`make test-fuzz` 运行引擎模块检查，`make e2e` 从当前源码独立构建 Release 并启动三个真实 fuzzer，全部就绪后共同运行至少 60 秒，检查执行进展及正常退出，不依赖 bench、Docker 或 gcov。E2E 需要本机已有插桩 Live555，默认路径为 `runs/legacy-live555/testOnDemandRTSPServer`，可用 `make e2e E2E_ARGS="--server /absolute/path/testOnDemandRTSPServer"` 指定。
+
+13 个 ProFuzzBench 目标的镜像构建、CMSS 实验和 gcov 回放见 [bench/](bench/README.md)。`make bench-list`、`make bench-check`、`make bench-test` 分别列出目标、执行静态预检和运行框架测试；`make bench-all BENCH_DURATION=60 BENCH_ARGS="--tag zsq"` 使用已有镜像运行全部目标。
+
 # AFLNet: A Greybox Fuzzer for Network Protocols
+
+以下内容主要为上游 AFLNet 文档。当前 `afl-fuzz` 依赖 CMSS 初始化的共享状态；多实例验收使用 `make e2e`，目标实验使用 `cmss_bench.py`，运行方式与上游单实例命令有所不同。
+
 AFLNet is a greybox fuzzer for protocol implementations. Unlike existing protocol fuzzers, it takes a mutational approach and uses state-feedback, in addition to code-coverage feedback, to guide the fuzzing process. AFLNet is seeded with a corpus of recorded message exchanges between the server and an actual client. No protocol specification or message grammars are required. It acts as a client and replays variations of the original sequence of messages sent to the server and retains those variations that were effective at increasing the coverage of the code or state space. To identify the server states that are exercised by a message sequence, AFLNet uses the server’s response codes. From this feedback, AFLNet identifies progressive regions in the state space, and systematically steers towards such regions.
 
 # Licences

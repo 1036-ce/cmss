@@ -104,7 +104,8 @@ def run_case(args, output, phase):
         (case.runtime / f"test-sync-release-{receiver}").touch()
         receiver_log = case.runtime / "slave1.log"
         if phase == "stop":
-            wait_for(lambda: process_info(receiver)["state"] == "Z", 8, "stop during imported execution")
+            wait_for(lambda: not Path(f"/proc/{receiver}").exists() or process_info(receiver)["state"] == "Z",
+                     8, "stop during imported execution")
         else:
             expression = re.compile(re.escape(f"import seed {seed_name} accepted=1 paths_imported=")+r"(\d+)")
             def admitted():
@@ -151,7 +152,9 @@ def run_case(args, output, phase):
         result["remaining_sysv_segments"] = [
             row for row in (dict(zip(fields, line.split())) for line in rows[1:])
             if int(row["cpid"]) in case.owned]
-        if (result.get("exit_code") != 0 or result.get("forced_cleanup_pids") or
+        expected_exit = 0
+        result["expected_controller_exit"] = expected_exit
+        if (result.get("exit_code") != expected_exit or result.get("forced_cleanup_pids") or
                 result["remaining_sysv_segments"] or
                 result.get("remaining_live_pids") or not result.get("shared_memory_released", True)):
             result.update(status="FAIL", cleanup_failure=True)

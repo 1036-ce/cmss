@@ -11,6 +11,7 @@
 #include <vector>
 #include <set>
 #include <errno.h>
+#include <cstring>
 
 extern "C" {
 #include "args.h"
@@ -45,16 +46,31 @@ void sig_setup() {
 
 
 static int finish_shutdown(int slave_cnt, shared_data_t *shada,
-                           shm_info_t *shm_info, const std::vector<pid_t> &children) {
-  bool complete = children.size() == static_cast<size_t>(slave_cnt);
-  if (!complete) log_error("master: incomplete startup requested=%d started=%zu",
+                           shm_info_t *shm_info, const std::vector<pid_t> &children,
+                           master_session *session = nullptr) {
+  bool complete = !shared_data_failed(shada) && children.size() == static_cast<size_t>(slave_cnt);
+  if (children.size() != static_cast<size_t>(slave_cnt)) log_error("master: incomplete startup requested=%d started=%zu",
                           slave_cnt, children.size());
+  __atomic_store_n(&shada->stopping, 1, __ATOMIC_RELEASE);
   for (pid_t pid : children) kill(pid, SIGINT);
-  for (pid_t pid : children) {
+  std::set<pid_t> waiting(children.begin(), children.end());
+  uint64_t deadline = ipc_now_ms() + 10000;
+  unsigned escalation = 0;
+  while (!waiting.empty()) {
+    if (session && !shared_data_failed(shada)) {
+      ipc_status_t status = session->service();
+      if (status != IPC_OK) {
+        log_error("master: IPC shutdown service failed: %s", ipc_status_name(status));
+        shared_data_fail(shada); complete = false;
+      }
+    }
+    for (auto it = waiting.begin(); it != waiting.end();) {
+    pid_t pid = *it;
     int status;
     pid_t waited;
-    do { waited = waitpid(pid, &status, 0); }
+    do { waited = waitpid(pid, &status, WNOHANG); }
     while (waited < 0 && errno == EINTR);
+    if (!waited) { ++it; continue; }
     if (waited != pid) {
       log_error("master: waitpid failed pid=%ld: %s", (long)pid, strerror(errno));
       complete = false;
@@ -68,7 +84,25 @@ static int finish_shutdown(int slave_cnt, shared_data_t *shada,
       }
       complete = false;
     }
+    it = waiting.erase(it);
+    }
+    if (waiting.empty()) break;
+    if (ipc_now_ms() >= deadline) {
+      complete = false;
+      if (escalation == 2) {
+        log_error("master: shutdown reap timeout remaining=%zu", waiting.size());
+        break;
+      }
+      int sig = escalation++ ? SIGKILL : SIGTERM;
+      log_error("master: shutdown timeout escalate signal=%d remaining=%zu", sig, waiting.size());
+      for (pid_t pid : waiting) kill(pid, sig);
+      deadline = ipc_now_ms() + 3000;
+    }
+    usleep(1000);
   }
+  if (shared_data_failed(shada)) complete = false;
+  if (session && session->pending.bytes)
+    log_info("master: stop cancels pending_downlink_bytes=%zu after child shutdown", session->pending.bytes);
   std::set<pid_t> pending(children.begin(), children.end());
   for (int sid = 0; sid < slave_cnt; ++sid) {
     pid_t owner = shared_data_finalized_pid(shada, sid);
@@ -95,7 +129,8 @@ static int finish_shutdown(int slave_cnt, shared_data_t *shada,
   } else {
     log_info("master: coverage saved file=%s complete=%d", output, complete);
   }
-  shared_data_dtor(slave_cnt, shada);
+  if (waiting.empty()) shared_data_dtor(slave_cnt, shada);
+  else log_error("master: shared semaphore destruction skipped: children still unreaped");
   shm_dtor(shm_info);
   log_info("master: fuzzing done complete=%d", complete);
   return complete ? 0 : 1;
@@ -104,57 +139,37 @@ static int finish_shutdown(int slave_cnt, shared_data_t *shada,
 int server(int slave_cnt, shared_data_t *shada, shm_info_t *shm_info,
            const std::vector<pid_t> &children) {
 	log_info("master: fuzzing start");
-	msg_queue_t *msg_que = &(shada->msg_que);
-
-	// key is sha512 string
-	std::unordered_map<std::string, seed_info_t> seed_pool;
-	mss_message_t receive_msg;
-	mss_message_t send_msg;
-	int len;
-
-	send_msg.from = -1;
-	send_msg.num  = 1;
-	for (int i = 0; i < slave_cnt; ++i) {
-		args_t args = args_common(i);
-		memcpy(send_msg.data, &args, sizeof(args_t));
-		send_msg.len = sizeof(args_t);
-		send_msg.to  = i;
-		send_msg.cmd = ARGS;
-		master_send_one(i, shada, &send_msg, message_real_length(&send_msg));
-		log_info("master: send args to slave %d", i);
-	}
+  master_session session(shada);
+  ipc_status_t status = session.start();
+  if (status != IPC_OK) shared_data_fail(shada);
+  std::set<pid_t> completed;
 
 	while (true) {
-		if (should_stop || children.size() != static_cast<size_t>(slave_cnt)) {
-      return finish_shutdown(slave_cnt, shada, shm_info, children);
+		if (should_stop || shared_data_failed(shada) || children.size() != static_cast<size_t>(slave_cnt)) {
+      return finish_shutdown(slave_cnt, shada, shm_info, children, &session);
 		}
-		if (master_try_fetch(msg_que, &receive_msg)) {
-			// msg_queue_dump(msg_que);
-			switch (receive_msg.cmd) {
-			case ARGS_ENSURE: {
-				log_info("master: receive ARGS_ENSURE from slave %d",
-				         receive_msg.from);
-				break;
-			}
-			case SEED_ENSURE: {
-				log_info("master: receive SEED_ENSURE from slave %d",
-				         receive_msg.from);
-				break;
-			}
-			case SYNC_SEED: {
-				master_sync_seed_handler(slave_cnt, shada, seed_pool,
-				                         receive_msg);
-				break;
-			}
-			default: {
-				log_warn("master: receive wrong cmd from slave %d",
-				         receive_msg.from);
-				break;
-			}
-			}
-		} else {
-			sleep(1);
-		}
+    status = session.service();
+    if (status != IPC_OK) {
+      log_error("master: IPC service failed: %s", ipc_status_name(status));
+      shared_data_fail(shada);
+    }
+    for (pid_t pid : children) {
+      if (completed.count(pid)) continue;
+      siginfo_t info{};
+      if (waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) || info.si_pid) {
+        bool finalized = false;
+        for (int sid = 0; sid < slave_cnt; ++sid)
+          if (shared_data_finalized_pid(shada, sid) == pid) finalized = true;
+        if (info.si_pid && info.si_code == CLD_EXITED && !info.si_status && finalized) {
+          completed.insert(pid);
+          log_info("master: child completed final merge pid=%ld", (long)pid);
+          continue;
+        }
+        log_error("master: child exited during IPC service pid=%ld", (long)pid);
+        shared_data_fail(shada); break;
+      }
+    }
+    usleep(1000);
 	}
 }
 

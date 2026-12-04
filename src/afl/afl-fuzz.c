@@ -294,6 +294,7 @@ stop_fuzzing:
 
   /* A normal stop during calibration needs the same final snapshot and
      publication as a stop from either fuzzing loop. */
+  cmss_client_finish(&client);
   bitmap_changed = 1;
   write_bitmap();
   cmss_client_finalize_coverage(&client, virgin_bits);
@@ -325,7 +326,7 @@ stop_fuzzing:
 
   OKF("We're done here. Have a nice day!\n");
 
-  exit(0);
+  exit(client.failed || shared_data_failed(client.shada) ? 1 : 0);
 
 }
 #endif

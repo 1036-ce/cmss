@@ -22,7 +22,7 @@ CFLAGS += -Wall -Wno-pointer-sign -Wno-unused-result
 CXXFLAGS ?= $(OPT_$(PROFILE))
 CXXFLAGS += -std=c++17
 LDLIBS := -ldl -lgvc -lcgraph -lm -lcap
-COMMON_NAMES := args message ring_buffer shm_info msg_queue shared_data log seed_info cvg_map
+COMMON_NAMES := args message ipc pending ring_buffer shm_info msg_queue shared_data log seed_info cvg_map
 COMMON := $(addprefix $(OBJ)/src/cmss/,$(addsuffix .o,$(COMMON_NAMES)))
 NET := $(OBJ)/src/aflnet/aflnet.o
 SLAVE := $(OBJ)/src/cmss/slave.o
@@ -34,11 +34,32 @@ FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
 all: $(BINS) aliases test_build
 
 .PHONY: test-fuzz
-test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds
+test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc
 	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
 	$(OUT)/checks/test-cvg-race
 	$(OUT)/checks/test-cvg-finalize
 .PHONY: test-seed-sync
+.PHONY: test-ipc-processes
+test-ipc-processes: $(OUT)/checks/cmss-ipc $(OUT)/checks/ipc-client
+	python3 tests/e2e/test_ipc.py --binaries $(OUT) $(IPC_ARGS)
+$(OUT)/checks/cmss-ipc: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(COMMON) $(OBJ)/tests/instrumentation/ipc-controller.o
+	@mkdir -p $(@D)
+	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto -Wl,--wrap=shared_data_init -Wl,--wrap=ring_buf_push_msg
+$(OUT)/checks/ipc-client: tests/instrumentation/ipc-client.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
+.PHONY: test-ipc
+test-ipc: $(OUT)/checks/test-ipc $(OUT)/checks/test-ipc-session
+	$(OUT)/checks/test-ipc
+	$(OUT)/checks/test-ipc-session saturation $(OUT)/checks
+	$(OUT)/checks/test-ipc-session duplicates $(OUT)/checks
+	$(OUT)/checks/test-ipc-session limits $(OUT)/checks
+$(OUT)/checks/test-ipc: tests/instrumentation/test-ipc.c $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
+$(OUT)/checks/test-ipc-session: tests/instrumentation/test-ipc-session.cpp $(OBJ)/src/cmss/master.o $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ -lcrypto -pthread
 test-seed-sync: $(OUT)/checks/test-seed-sync $(OUT)/checks/sync-server
 	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks format
 	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks context

@@ -3,6 +3,7 @@
 #include "shm_info.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
@@ -16,12 +17,12 @@ int main(int argc, char **argv) {
     seed_info_t seed = {0}; seed_info_set_file_name(argv[3], strlen(argv[3]), &seed);
     mss_message_t message = {.cmd=SYNC_SEED, .len=sizeof(seed),
       .from=!strcmp(argv[1], "notify") ? sid : -1,
-      .to=!strcmp(argv[1], "notify") ? -1 : sid};
+      .to=!strcmp(argv[1], "notify") ? -1 : sid, .request_id=1};
     memcpy(message.data, &seed, sizeof(seed));
     if (!strcmp(argv[1], "notify"))
-      ok=msg_queue_push_msg(&shared->msg_que,(char *)&message,message_real_length(&message));
+      ok=msg_queue_push_msg(&shared->msg_que,(char *)&message,message_real_length(&message)) == IPC_OK;
     else if (!strcmp(argv[1], "deliver"))
-      ok=ring_buf_push_msg(&shared->ring_bufs[sid],(char *)&message,message_real_length(&message));
+      ok=ring_buf_push_msg(&shared->ring_bufs[sid],(char *)&message,message_real_length(&message)) == IPC_OK;
     else ok=false;
   } else ok=false;
   munmap(mapping.data,mapping.size); close(mapping.fd);

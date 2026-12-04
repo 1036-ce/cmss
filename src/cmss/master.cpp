@@ -2,6 +2,7 @@
 #include <openssl/sha.h>
 #include <filesystem>
 #include <cerrno>
+#include <cstring>
 #include "config.h"
 
 #include "master.h"
@@ -59,89 +60,141 @@ static bool read_seed(const char *path, std::string &content) {
   return success;
 }
 
-void master_sync_seed_handler(
+static ipc_status_t send_or_queue(int sid, shared_data_t *shared, const mss_message_t &msg,
+                                  ipc_pending_t *pending) {
+  if (pending) return ipc_pending_add(pending, sid, &msg, HELLO, ipc_now_ms(), 0);
+  return master_send_one(sid, shared, &msg, message_real_length(&msg));
+}
+static ipc_status_t acknowledge(shared_data_t *shared, const mss_message_t &received,
+                                ipc_pending_t *pending) {
+  mss_message_t ack{}; ack.from = -1; ack.to = received.from;
+  ack.cmd = SEED_ENSURE; ack.request_id = received.request_id;
+  return send_or_queue(received.from, shared, ack, pending);
+}
+
+ipc_status_t master_sync_seed_handler(
     int slave_cnt, shared_data_t *shada,
     std::unordered_map<std::string, seed_info_t> &seed_pool,
-    const mss_message_t &receive_msg) {
+    const mss_message_t &receive_msg, ipc_pending_t *pending) {
 
   seed_info_t seed_info{};
-  if (receive_msg.len != sizeof(seed_info) || receive_msg.from < 0 ||
+  if (receive_msg.cmd != SYNC_SEED || !receive_msg.request_id ||
+      receive_msg.len != sizeof(seed_info) || receive_msg.from < 0 ||
       receive_msg.from >= slave_cnt || slave_cnt > MAX_PROCESS_CNT) {
     log_error("master: invalid sync seed notification from=%d length=%d",
               receive_msg.from, receive_msg.len);
-    return;
+    return IPC_INVALID;
   }
   memcpy(&seed_info, receive_msg.data, sizeof(seed_info));
   if (!seed_info.seed_file_name[0] ||
       !memchr(seed_info.seed_file_name, 0, sizeof(seed_info.seed_file_name))) {
     log_error("master: invalid sync seed path from=%d", receive_msg.from);
-    return;
+    return IPC_INVALID;
   }
 	log_info("master: receive SYNC_SEED from slave %d, "
 	         "seed_file_name is: %s",
 	         receive_msg.from, seed_info.seed_file_name);
 
   std::string content;
-  if (!read_seed(seed_info.seed_file_name, content)) return;
+  if (!read_seed(seed_info.seed_file_name, content)) return IPC_ERROR;
   std::string sha512 = get_sha512_str(content.data(), content.size());
   if (seed_pool.count(sha512)) {
     log_info("seed: %s has existed in global seed pool", seed_info.seed_file_name);
-    return;
+    return acknowledge(shada, receive_msg, pending);
   }
   if (!master_save_seed(receive_msg.from, seed_info.seed_file_name,
-                        content.data(), content.size())) return;
+                        content.data(), content.size())) return IPC_ERROR;
   seed_pool.emplace(std::move(sha512), seed_info);
 
-	mss_message_t send_msg;
+	mss_message_t send_msg{};
+  send_msg.request_id = receive_msg.request_id;
 	send_msg.from = -1;
 	send_msg.to   = -2;
 	send_msg.cmd  = SYNC_SEED;
 	send_msg.len  = receive_msg.len;
 	memcpy(send_msg.data, &seed_info, receive_msg.len);
-	master_send_all_except(slave_cnt, receive_msg.from, shada, &send_msg,
-	                       message_real_length(&send_msg));
+  for (int sid = 0; sid < slave_cnt; ++sid) {
+    if (sid == receive_msg.from) continue;
+    ipc_status_t status = send_or_queue(sid, shada, send_msg, pending);
+    if (status != IPC_OK) return status;
+  }
 	log_info("master: send all other slaves SYNC_SEED");
 
-	send_msg.from = -1;
-	send_msg.to   = receive_msg.from;
-	send_msg.cmd  = SEED_ENSURE;
-	send_msg.len  = 0;
-	master_send_one(receive_msg.from, shada, &send_msg,
-	                message_real_length(&send_msg));
-	log_info("master: send slave %d SEED_ENSURE", receive_msg.from);
-
+  return acknowledge(shada, receive_msg, pending);
 }
 
 
-void master_send_one(int sid, shared_data_t* shada, const mss_message_t *msg, const int len) {
+ipc_status_t master_send_one(int sid, shared_data_t* shada, const mss_message_t *msg, int len) {
+  if (sid < 0 || sid >= shada->slave_count || message_validate(msg, len, shada->slave_count) != IPC_OK)
+    return IPC_INVALID;
   ring_buffer_t *ring_buf = &shada->ring_bufs[sid];
-  ring_buf_push_msg(ring_buf, (const char*)msg, len);
+  return ring_buf_push_msg(ring_buf, (const char*)msg, len);
 }
 
-void master_send_all(int slave_cnt, shared_data_t* shada, const mss_message_t *msg, const int len) {
-  for (int sid = 0; sid < slave_cnt; ++sid) {
-    master_send_one(sid, shada, msg, len);
-  }
+ipc_status_t master_send_all(int slave_cnt, shared_data_t* shada, const mss_message_t *msg, int len) {
+  return master_send_all_except(slave_cnt, -1, shada, msg, len);
 }
 
-void master_send_all_except(int slave_cnt, int sid, shared_data_t* shada, const mss_message_t *msg, const int len) {
+ipc_status_t master_send_all_except(int slave_cnt, int sid, shared_data_t* shada, const mss_message_t *msg, int len) {
+  if (slave_cnt < 1 || slave_cnt > shada->slave_count) return IPC_INVALID;
+  ipc_status_t result = IPC_OK;
   for (int id = 0; id < slave_cnt; ++id) {
     if (id == sid) {
       continue;
     }
-    master_send_one(id, shada, msg, len);
+    ipc_status_t status = master_send_one(id, shada, msg, len);
+    if (status != IPC_OK) result = status;
   }
+  return result;
 }
 
-bool master_try_fetch(msg_queue_t* msg_que, mss_message_t* msg) {
+ipc_status_t master_try_fetch(msg_queue_t* msg_que, mss_message_t* msg, int count) {
   int len;
-  bool success = msg_queue_try_get_msg(msg_que, (char*)msg, &len);
-  return success;
+  ipc_status_t status = msg_queue_try_get_msg(msg_que, (char*)msg, sizeof(*msg), &len);
+  return status == IPC_OK ? message_validate(msg, len, count) : status;
 }
 
-void master_fetch(msg_queue_t* msg_que, mss_message_t* msg) {
-  int len;
-  msg_queue_get_msg(msg_que, (char*)msg, &len);
+master_session::master_session(shared_data_t *s) : shared(s) {
+  ipc_pending_init(&pending, CMSS_PENDING_BUDGET, CMSS_REQUEST_TIMEOUT_MS);
+}
+master_session::~master_session() { ipc_pending_clear(&pending); }
+ipc_status_t master_session::start() {
+  for (int sid = 0; sid < shared->slave_count; ++sid) {
+    mss_message_t msg{}; msg.cmd = ARGS; msg.from = -1; msg.to = sid; msg.request_id = 1;
+    args_t args = args_common(sid); msg.len = sizeof(args); memcpy(msg.data, &args, sizeof(args));
+    ipc_status_t status = ipc_pending_add(&pending, sid, &msg, ARGS_ENSURE, ipc_now_ms(), CMSS_CONFIG_TIMEOUT_MS);
+    if (status != IPC_OK) return status;
+  }
+  return IPC_OK;
+}
+ipc_status_t master_session::service() {
+  for (unsigned processed = 0; processed < 64; ++processed) {
+    mss_message_t msg{};
+    ipc_status_t status = master_try_fetch(&shared->msg_que, &msg, shared->slave_count);
+    if (status == IPC_BUSY) {
+      if (!busy_since) busy_since = ipc_now_ms();
+      if (ipc_now_ms() - busy_since >= CMSS_REQUEST_TIMEOUT_MS) {
+        log_error("master: uplink lock timeout"); return IPC_TIMEOUT;
+      }
+      break;
+    }
+    busy_since = 0;
+    if (status == IPC_EMPTY) break;
+    if (status != IPC_OK || msg.to != -1 || msg.from < 0) return IPC_INVALID;
+    if (msg.cmd == ARGS_ENSURE && msg.request_id == 1) {
+      configured[msg.from] = true;
+      ipc_pending_ack(&pending, msg.from, ARGS_ENSURE, msg.request_id);
+    } else if (msg.cmd == SYNC_SEED && configured[msg.from]) {
+      if (msg.request_id <= accepted[msg.from]) status = acknowledge(shared, msg, &pending);
+      else if (msg.request_id != accepted[msg.from] + 1) return IPC_INVALID;
+      else {
+        status = master_sync_seed_handler(shared->slave_count, shared, seeds, msg, &pending);
+        if (status == IPC_OK) accepted[msg.from] = msg.request_id;
+      }
+      if (status != IPC_OK) return status;
+    } else return IPC_INVALID;
+  }
+  return ipc_pending_pump(&pending, shared, false, ipc_now_ms());
 }
 
 char* get_slave_path(int argc, char **argv) {

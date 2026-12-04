@@ -18,6 +18,7 @@
 #include "args.h"
 #include "shm_info.h"
 #include "slave.h"
+#include "pending.h"
 typedef struct {
   args_t args;
   shm_info_t shm_info;
@@ -26,10 +27,14 @@ typedef struct {
   ring_buffer_t *ring_buf;
   msg_queue_t *msg_que;
   cvg_map_t *cvg_map;
+  ipc_pending_t pending;
+  uint64_t next_request, config_request, busy_since;
+  int failed;
 } cmss_client_t;
-void cmss_client_connect(cmss_client_t *);
-bool cmss_client_try_fetch(cmss_client_t *, mss_message_t *);
+ipc_status_t cmss_client_connect(cmss_client_t *);
+ipc_status_t cmss_client_try_fetch(cmss_client_t *, mss_message_t *);
 bool cmss_client_update_coverage(cmss_client_t *, const uint8_t *);
-void cmss_client_send_seed(cmss_client_t *, const seed_info_t *);
+ipc_status_t cmss_client_send_seed(cmss_client_t *, const seed_info_t *);
+ipc_status_t cmss_client_finish(cmss_client_t *);
 /* Final coverage publication only; does not enqueue seed notifications. */
 void cmss_client_finalize_coverage(cmss_client_t *, const uint8_t *);

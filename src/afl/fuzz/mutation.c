@@ -142,7 +142,9 @@ u8 common_fuzz_stuff_orig(char** argv, u8* out_buf, u32 len) {
     if (cmss_client_update_coverage(&client, virgin_bits)) {
       seed_info_t seed_info;
       seed_info_set_file_name((char *)queue_top->fname, strlen((char *)queue_top->fname), &seed_info);
-      cmss_client_send_seed(&client, &seed_info);
+      if (cmss_client_send_seed(&client, &seed_info) != IPC_OK) {
+        stop_soon = 1; return 1;
+      }
       log_info("slave %d: send SYNC_SEED to master, send_file_name: %s", client.sid, seed_info.seed_file_name);
     }
     else {

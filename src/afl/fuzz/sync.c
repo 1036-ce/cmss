@@ -115,7 +115,10 @@ cleanup:
 
 void cmss_process_messages(char **argv) {
   mss_message_t msg;
-  while (!stop_soon && cmss_client_try_fetch(&client, &msg)) {
+  for (unsigned processed = 0; !stop_soon && processed < 64; ++processed) {
+    ipc_status_t status = cmss_client_try_fetch(&client, &msg);
+    if (status == IPC_EMPTY) break;
+    if (status != IPC_OK) { stop_soon = 1; break; }
     switch (msg.cmd) {
       case SEED_ENSURE:
         log_info("slave %d: receive SEED_ENSURE from master", client.sid);

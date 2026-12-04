@@ -514,4 +514,6 @@ void args_setup(void) {
   terminate_child = client.args.terminate_child;
   region_level_mutation = client.args.region_level_mutation;
 }
-void slave_init(void) { cmss_client_connect(&client); }
+void slave_init(void) {
+  if (cmss_client_connect(&client) != IPC_OK) exit(1);
+}

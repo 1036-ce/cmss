@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from cmss import (LocalE2E, LOCK, ROOT, check_fuzzer, digest, manifest,
+from cmss import (LocalE2E, LOCK, ROOT, SHM, check_fuzzer, digest, manifest,
                   preflight, process_info, read_stats, source_files)
 
 PHASES = ("before-fork", "during-fork", "initialization", "loop", "no-new-seeds", "nonzero",
@@ -30,10 +30,11 @@ def wait_for(predicate, seconds, description):
     raise RuntimeError(f"Timed out: {description}")
 
 
-def snapshot(binaries, directory, name):
+def snapshot(binaries, directory, name, shared_fd=None):
     path = directory / name
-    probe = subprocess.run([str(binaries / "checks/test-cvg-finalize"),
-                            "--snapshot", str(path)], check=True,
+    command = [str(binaries / "checks/test-cvg-finalize"), "--snapshot", str(path)]
+    if shared_fd is not None: command.append(str(shared_fd))
+    probe = subprocess.run(command, pass_fds=() if shared_fd is None else (shared_fd,), check=True,
                            capture_output=True, text=True, timeout=5)
     return json.loads(probe.stdout), path.read_bytes()
 
@@ -45,6 +46,7 @@ def run_case(args, output):
     case.build = ROOT
     expected_code = 1 if args.phase in (*EXIT_FAULTS, "partial-start") else 0
     expected_map = None
+    shared_fd = None
     try:
         launcher = case.prepare()
         config_path = case.runtime / "launch.json"
@@ -135,7 +137,10 @@ def run_case(args, output):
                 raise RuntimeError("Initialization stop was too late")
         else:
             wait_for(case.ready, 45, "all fuzzers in the loop")
-        before_pids, before_map = snapshot(args.binaries, case.runtime, "before-stop-shared-map")
+        # Retain this run's object for read-only final snapshots even if the
+        # supervised controller has already unlinked its name after failure.
+        shared_fd = os.open(SHM, os.O_RDONLY)
+        before_pids, before_map = snapshot(args.binaries, case.runtime, "before-stop-shared-map", shared_fd)
         if before_pids != [0, 0]:
             raise RuntimeError("A running fuzzer published final completion")
         if args.phase in (*EARLY_STOPS, "initialization", "no-new-seeds"):
@@ -158,7 +163,7 @@ def run_case(args, output):
         result["forks_after_stop_request"] = len(list(case.runtime.glob("unexpected-fork-*")))
         if args.phase == "before-fork" and list(case.runtime.glob("unexpected-fork-*")):
             raise RuntimeError("Fuzzer started a target after the early stop request")
-        completed, final_map = snapshot(args.binaries, case.runtime, "final-shared-map")
+        completed, final_map = snapshot(args.binaries, case.runtime, "final-shared-map", shared_fd)
         result["completed_pids"] = completed
         maps = [path.read_bytes() for path in sorted(case.runtime.glob("fuzzer*/fuzz_bitmap"))]
         if len(maps) != 2 or any(len(data) != 65536 for data in maps):
@@ -197,6 +202,7 @@ def run_case(args, output):
         result["reason"] = str(error)
     finally:
         case.stop()
+        if shared_fd is not None: os.close(shared_fd)
         rows = Path("/proc/sysvipc/shm").read_text().splitlines()
         fields = rows[0].split()
         result["remaining_sysv_segments"] = [

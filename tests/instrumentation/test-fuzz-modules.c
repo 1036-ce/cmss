@@ -68,21 +68,22 @@ static void test_clients(void) {
   assert(a && b);
   shared_data_init(1,a);
   shared_data_init(1,b);
-  cmss_client_t ca = {.sid=0,.msg_que=&a->msg_que,.ring_buf=&a->ring_bufs[0],.cvg_map=&a->cvg_map};
-  cmss_client_t cb = {.sid=0,.msg_que=&b->msg_que,.ring_buf=&b->ring_bufs[0],.cvg_map=&b->cvg_map};
+  cmss_client_t ca = {.sid=0,.shada=a,.msg_que=&a->msg_que,.ring_buf=&a->ring_bufs[0],.cvg_map=&a->cvg_map};
+  cmss_client_t cb = {.sid=0,.shada=b,.msg_que=&b->msg_que,.ring_buf=&b->ring_bufs[0],.cvg_map=&b->cvg_map};
   seed_info_t seed = {0};
   strcpy(seed.seed_file_name,"test-seed");
-  cmss_client_send_seed(&ca,&seed);
+  assert(cmss_client_send_seed(&ca,&seed) == IPC_OK);
   mss_message_t msg;
   int len;
-  assert(msg_queue_try_get_msg(&a->msg_que,(char*)&msg,&len));
+  assert(msg_queue_try_get_msg(&a->msg_que,(char*)&msg,sizeof(msg),&len) == IPC_OK);
   assert(msg.cmd==SYNC_SEED);
-  assert(!msg_queue_try_get_msg(&b->msg_que,(char*)&msg,&len));
-  assert(!cmss_client_try_fetch(&cb,&msg));
+  assert(msg_queue_try_get_msg(&b->msg_que,(char*)&msg,sizeof(msg),&len) == IPC_EMPTY);
+  assert(cmss_client_try_fetch(&cb,&msg) == IPC_EMPTY);
   uint8_t bits[CVG_MAP_SIZE];
   memset(bits,255,sizeof(bits));bits[0]=254;
   assert(cmss_client_update_coverage(&ca,bits));
   assert(cvg_map_get(cb.cvg_map,0)==255);
+  ipc_pending_clear(&ca.pending); ipc_pending_clear(&cb.pending);
   shared_data_dtor(1,a);shared_data_dtor(1,b);
   free(a);free(b);
 }

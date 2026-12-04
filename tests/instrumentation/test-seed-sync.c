@@ -98,7 +98,7 @@ static void setup_engine(void) {
 
 static mss_message_t notification(const char *path) {
   seed_info_t seed = {0}; seed_info_set_file_name(path, strlen(path), &seed);
-  mss_message_t msg = {.cmd = SYNC_SEED, .from = -1, .to = 1, .len = sizeof(seed)};
+  mss_message_t msg = {.cmd = SYNC_SEED, .from = -1, .to = 1, .len = sizeof(seed), .request_id = 1};
   memcpy(msg.data, &seed, sizeof(seed)); return msg;
 }
 
@@ -150,7 +150,7 @@ int main(int argc, char **argv) {
     max_seed_region_count = 2;
     CHECK(!common_fuzz_stuff(target, (u8 *)sample, sizeof(sample)-1));
     mss_message_t sent; int length;
-    CHECK(msg_queue_try_get_msg(client.msg_que, (char *)&sent, &length));
+    CHECK(msg_queue_try_get_msg(client.msg_que, (char *)&sent, sizeof(sent), &length) == IPC_OK);
     seed_info_t seed; memcpy(&seed, sent.data, sizeof(seed));
     CHECK(!strcmp(seed.seed_file_name, (char *)queue_top->fname));
     check_file(seed.seed_file_name, sample, sizeof(sample)-1);
@@ -189,7 +189,7 @@ int main(int argc, char **argv) {
       if (stopping) cleanup_script=(u8 *)"kill -INT $PPID";
       if (!strcmp(argv[3], "interrupted-read")) read_fault=1;
       if (dispatch) {
-        CHECK(ring_buf_push_msg(client.ring_buf, (char *)&msg, message_real_length(&msg)));
+        CHECK(ring_buf_push_msg(client.ring_buf, (char *)&msg, message_real_length(&msg)) == IPC_OK);
         cmss_process_messages(target);
       } else slave_sync_seed_handler(&msg, target);
     }
@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
       check_file((char *)queue_top->fname, sample, sizeof(sample)-1);
       check_wire();
       if (dispatch) {
-        CHECK(ring_buf_push_msg(client.ring_buf, (char *)&msg, message_real_length(&msg)));
+        CHECK(ring_buf_push_msg(client.ring_buf, (char *)&msg, message_real_length(&msg)) == IPC_OK);
         cmss_process_messages(target);
       } else slave_sync_seed_handler(&msg, target);
       CHECK(queued_imported == 1 && queued_paths == 1);
@@ -220,6 +220,7 @@ int main(int argc, char **argv) {
   delete_kl_messages(kl_messages); kl_messages = NULL;
   ck_free(response_buf); ck_free(response_bytes);
   destroy_queue();
+  ipc_pending_clear(&client.pending);
   shared_data_dtor(2, client.shada); free(client.shada);
   fclose(stats_ctx.plot_file); close(dev_null_fd); close(out_dir_fd); close(dev_urandom_fd);
   free(server); alarm(0); return 0;

@@ -13,6 +13,7 @@ extern "C" {
 #include "shared_data.h"
 #include "shm_info.h"
 #include "seed_info.h"
+#include "pending.h"
 }
 
 //=================== master utils ====================
@@ -21,20 +22,30 @@ void log_init();
 
 std::string get_sha512_str(const char *str, std::size_t len);
 
-void master_sync_seed_handler(
+ipc_status_t master_sync_seed_handler(
     int slave_cnt, shared_data_t *shada,
     std::unordered_map<std::string, seed_info_t> &seed_pool,
-    const mss_message_t &receive_msg);
+    const mss_message_t &receive_msg, ipc_pending_t *pending = nullptr);
 
-void master_send_one(int sid, shared_data_t* shada, const mss_message_t *msg, const int len);
+ipc_status_t master_send_one(int sid, shared_data_t* shada, const mss_message_t *msg, int len);
 
-void master_send_all(int slave_cnt, shared_data_t* shada, const mss_message_t *msg, const int len);
+ipc_status_t master_send_all(int slave_cnt, shared_data_t* shada, const mss_message_t *msg, int len);
 
-void master_send_all_except(int slave_cnt, int sid, shared_data_t* shada, const mss_message_t *msg, const int len);
+ipc_status_t master_send_all_except(int slave_cnt, int sid, shared_data_t* shada, const mss_message_t *msg, int len);
 
-bool master_try_fetch(msg_queue_t* msg_que, mss_message_t* msg);
+ipc_status_t master_try_fetch(msg_queue_t* msg_que, mss_message_t* msg, int count = MAX_PROCESS_CNT);
 
-void master_fetch(msg_queue_t* msg_que, mss_message_t* msg);
+struct master_session {
+  shared_data_t *shared;
+  ipc_pending_t pending{};
+  std::unordered_map<std::string, seed_info_t> seeds;
+  uint64_t accepted[MAX_PROCESS_CNT]{}, busy_since = 0;
+  bool configured[MAX_PROCESS_CNT]{};
+  explicit master_session(shared_data_t *shared);
+  ~master_session();
+  ipc_status_t start();
+  ipc_status_t service();
+};
 
 char* get_slave_path(int argc, char **argv);
 

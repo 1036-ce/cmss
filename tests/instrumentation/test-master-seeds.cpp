@@ -72,11 +72,12 @@ static size_t archives(const std::string &expected) {
   return count;
 }
 
-static void check_notifications(shared_data_t *shared, bool expected) {
+static void check_notifications(shared_data_t *shared, bool expected, bool broadcast = true) {
   for (int sid = 0; sid < 2; ++sid) {
     mss_message_t msg{}; int length = 0;
-    CHECK(ring_buf_try_get_msg(&shared->ring_bufs[sid], reinterpret_cast<char *>(&msg), &length) == expected);
-    if (expected) {
+    bool received = expected && (!sid || broadcast);
+    CHECK(ring_buf_try_get_msg(&shared->ring_bufs[sid], reinterpret_cast<char *>(&msg), sizeof(msg), &length) == (received ? IPC_OK : IPC_EMPTY));
+    if (received) {
       CHECK(msg.cmd == (sid ? SYNC_SEED : SEED_ENSURE));
       CHECK(msg.to == (sid ? -2 : 0) && msg.from == -1);
       CHECK(length == message_real_length(&msg));
@@ -93,7 +94,7 @@ static void check_archive_retry(const char *output) {
   std::string bytes = unhex(fixtures[0].input);
   write_file("id:000001,raw", bytes);
   seed_info_t seed{}; seed_info_set_file_name("id:000001,raw", 13, &seed);
-  mss_message_t msg{}; msg.from = 0; msg.cmd = SYNC_SEED; msg.len = sizeof(seed);
+  mss_message_t msg{}; msg.from = 0; msg.cmd = SYNC_SEED; msg.len = sizeof(seed); msg.request_id = 1;
   memcpy(msg.data, &seed, sizeof(seed));
   size_t before = descriptors();
   /* Destination directory is absent: no archive, pool entry or notification. */
@@ -117,7 +118,7 @@ static void enter_directory(const char *output) {
 
 static mss_message_t notification(const char *path) {
   seed_info_t seed{}; seed_info_set_file_name(path, strlen(path), &seed);
-  mss_message_t msg{}; msg.cmd = SYNC_SEED; msg.from = 0; msg.len = sizeof(seed);
+  mss_message_t msg{}; msg.cmd = SYNC_SEED; msg.from = 0; msg.len = sizeof(seed); msg.request_id = 1;
   memcpy(msg.data, &seed, sizeof(seed)); return msg;
 }
 
@@ -138,7 +139,7 @@ static void check_dedup(const char *output) {
     /* Same bytes at a different filename are still a duplicate. */
     write_file("id:000002,copy", bytes); msg = notification("id:000002,copy");
     master_sync_seed_handler(2, shared, pool, msg);
-    CHECK(pool.size() == expected.size()); check_notifications(shared, false);
+    CHECK(pool.size() == expected.size()); check_notifications(shared, true, false);
     std::multiset<std::string> actual;
     for (const auto &entry : std::filesystem::directory_iterator("master")) {
       std::ifstream in(entry.path(), std::ios::binary);

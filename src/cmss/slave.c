@@ -1,6 +1,9 @@
 #include "slave.h"
 #include "types.h"
 #include "log.h"
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 ipc_status_t slave_try_fetch(ring_buffer_t *ring_buf, mss_message_t *msg) {
@@ -27,7 +30,31 @@ bool slave_update_cvg_map(cvg_map_t *cvg_map, const uint8_t *virgin_map) {
   return ret;
 }
 
+static bool parse_instance_index(const char *env, int slave_count, int *out) {
+  if (!env || env[0] < '0' || env[0] > '9') return false;
+  for (const char *p = env; *p; ++p) {
+    if (*p < '0' || *p > '9') return false;
+  }
+  errno = 0;
+  char *end = NULL;
+  long value = strtol(env, &end, 10);
+  if (errno || !end || *end != '\0' || value < 0 || value >= slave_count || value >= MAX_PROCESS_CNT) {
+    return false;
+  }
+  *out = (int)value;
+  return true;
+}
+
 int get_sid(shared_data_t *shada) {
+  const char *env = getenv(CMSS_INSTANCE_ENV);
+  bool has_explicit = (env != NULL);
+  int requested = -1;
+  if (has_explicit && !parse_instance_index(env, shada->slave_count, &requested)) {
+    log_error("slave: invalid %s='%s' (expected 0..%d)",
+              CMSS_INSTANCE_ENV, env, shada->slave_count - 1);
+    shared_data_fail(shada);
+    return -1;
+  }
   uint64_t deadline = ipc_now_ms() + CMSS_CONFIG_TIMEOUT_MS;
   ipc_status_t status;
   while ((status = ipc_try_lock(&shada->sid_mtx)) == IPC_BUSY) {
@@ -38,12 +65,34 @@ int get_sid(shared_data_t *shada) {
     usleep(1000);
   }
   if (status != IPC_OK) { shared_data_fail(shada); return -1; }
-	int sid = shada->sid;
-	++shada->sid;
+  int sid = -1;
+  pid_t self = getpid();
+  if (has_explicit) {
+    if (shada->slots[requested].owner_pid != 0) {
+      log_error("slave: duplicate registration for sid=%d existing_pid=%ld current_pid=%ld",
+                requested, (long)shada->slots[requested].owner_pid, (long)self);
+    } else {
+      shada->slots[requested].owner_pid = self;
+      ++shada->sid;
+      sid = requested;
+    }
+  } else {
+    int candidate = 0;
+    while (candidate < shada->slave_count && shada->slots[candidate].owner_pid != 0) {
+      ++candidate;
+    }
+    if (candidate >= 0 && candidate < shada->slave_count) {
+      shada->slots[candidate].owner_pid = self;
+      if (candidate + 1 > shada->sid) shada->sid = candidate + 1;
+      sid = candidate;
+    } else {
+      log_error("slave: no free instance slot available count=%d", shada->slave_count);
+    }
+  }
   if (sem_post(&shada->sid_mtx) || sid < 0 || sid >= shada->slave_count) {
     shared_data_fail(shada); return -1;
   }
-	return sid;
+  return sid;
 }
 
 ring_buffer_t *get_local_ring_buf(int sid, shared_data_t *shada) {

@@ -774,6 +774,7 @@ void fuzz_parse_options(int argc, char **argv, u8 **extras_dir) {
 
       case 'P': /* protocol to be tested */
         if (protocol_selected) FATAL("Multiple -P options not supported");
+        protocol_name = (u8 *)optarg;
 
         if (!strcmp(optarg, "RTSP")) {
           extract_requests = &extract_requests_rtsp;

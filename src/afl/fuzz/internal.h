@@ -81,6 +81,7 @@
 #include "fuzz_types.h"
 #include "stats.h"
 #include "cmss_client.h"
+#include "adapter.h"
 
 extern u8 * in_dir;
 extern u8 * out_file;
@@ -210,6 +211,7 @@ extern u32 poll_wait_msecs;
 extern u32 socket_timeout_usecs;
 extern u8 net_protocol;
 extern u8 * net_ip;
+extern u8 * protocol_name;
 extern u32 net_port;
 extern char * response_buf;
 extern int response_buf_size;

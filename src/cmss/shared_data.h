@@ -12,7 +12,7 @@
 #include "cvg_map.h"
 
 #define CMSS_SHARED_MAGIC UINT64_C(0x434d53535441534b)
-#define CMSS_SHARED_VERSION 1u
+#define CMSS_SHARED_VERSION 2u
 typedef struct {
   uint64_t magic, total_size;
   uint32_t version, header_size, ready;
@@ -21,11 +21,21 @@ typedef struct {
   char task_id[33];
 } shared_header_t;
 
+typedef struct {
+  pid_t owner_pid;
+  uint8_t endpoint_registered;
+  uint8_t protocol;
+  uint16_t port;
+  uint16_t source_port;
+  char host[CMSS_ENDPOINT_HOST_SIZE];
+} cmss_instance_slot_t;
+
 typedef struct shared_data_t {
   shared_header_t header;
   int sid;
   int slave_count, ipc_failed, stopping;
   sem_t sid_mtx;
+  cmss_instance_slot_t slots[MAX_PROCESS_CNT];
   ring_buffer_t ring_bufs[MAX_PROCESS_CNT];
   msg_queue_t msg_que;
   cvg_map_t cvg_map;
@@ -41,6 +51,10 @@ void shared_data_publish_finalized(shared_data_t *shada, int sid, pid_t pid);
 pid_t shared_data_finalized_pid(const shared_data_t *shada, int sid);
 void shared_data_fail(shared_data_t *shada);
 bool shared_data_failed(const shared_data_t *shada);
+bool shared_data_register_endpoint(shared_data_t *shada, int sid, uint8_t protocol,
+                                   const char *host, uint16_t port, uint16_t source_port);
+bool shared_data_is_registered_endpoint(const shared_data_t *shada, uint8_t protocol,
+                                        const char *host, uint16_t port, int *matched_sid);
 /* NULL means valid; no queue or semaphore is touched by this check. */
 const char *shared_data_error(const shared_data_t *s, size_t mapped_size,
                               const char *expected_task, bool check_cwd);

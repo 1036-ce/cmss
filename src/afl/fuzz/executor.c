@@ -472,10 +472,11 @@ u8 run_target(char** argv, u32 timeout) {
   setitimer(ITIMER_REAL, &it, NULL);
 
   /* The SIGALRM handler simply kills the child_pid and sets child_timed_out. */
+  int net_failed = 0;
 
   if (dumb_mode == 1 || no_forkserver) {
     if (use_net) {
-      send_over_network();
+      net_failed = send_over_network();
     }
     if (waitpid(child_pid, &status, 0) <= 0) {
       PFATAL("waitpid() failed");
@@ -483,7 +484,7 @@ u8 run_target(char** argv, u32 timeout) {
 
   } else {
     if (use_net) {
-      send_over_network();
+      net_failed = send_over_network();
     }
     s32 res;
 
@@ -552,6 +553,10 @@ u8 run_target(char** argv, u32 timeout) {
   }
 
   if ((dumb_mode == 1 || no_forkserver) && tb4 == EXEC_FAIL_SIG) {
+    return FAULT_ERROR;
+  }
+
+  if (net_failed && !stop_soon && !child_timed_out) {
     return FAULT_ERROR;
   }
 

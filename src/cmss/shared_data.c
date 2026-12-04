@@ -1,4 +1,6 @@
 #include "shared_data.h"
+#include "ipc.h"
+#include "log.h"
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -6,6 +8,7 @@
 
 void shared_data_init(const int slave_cnt, shared_data_t* shada) {
   memset(&shada->header, 0, sizeof(shada->header));
+  memset(shada->slots, 0, sizeof(shada->slots));
   shada->sid = 0;
   shada->slave_count = slave_cnt;
   shada->ipc_failed = shada->stopping = 0;
@@ -74,4 +77,91 @@ void shared_data_publish_finalized(shared_data_t *shada, int sid, pid_t pid) {
 
 pid_t shared_data_finalized_pid(const shared_data_t *shada, int sid) {
   return __atomic_load_n(&shada->coverage_finalized[sid], __ATOMIC_ACQUIRE);
+}
+
+bool shared_data_register_endpoint(shared_data_t *shada, int sid, uint8_t protocol,
+                                   const char *host, uint16_t port, uint16_t source_port) {
+  if (!shada || sid < 0 || sid >= shada->slave_count || shada->slave_count > MAX_PROCESS_CNT ||
+      !host || !host[0] || strlen(host) >= CMSS_ENDPOINT_HOST_SIZE || port == 0 ||
+      (source_port != 0 && source_port == port)) {
+    log_error("slave %d: invalid endpoint registration params host=%s port=%u source_port=%u",
+              sid, host ? host : "(null)", (unsigned)port, (unsigned)source_port);
+    if (shada) shared_data_fail(shada);
+    return false;
+  }
+  uint64_t deadline = ipc_now_ms() + CMSS_CONFIG_TIMEOUT_MS;
+  ipc_status_t status;
+  while ((status = ipc_try_lock(&shada->sid_mtx)) == IPC_BUSY) {
+    if (ipc_now_ms() >= deadline || shared_data_failed(shada) ||
+        __atomic_load_n(&shada->stopping, __ATOMIC_ACQUIRE)) {
+      shared_data_fail(shada);
+      return false;
+    }
+    usleep(1000);
+  }
+  if (status != IPC_OK) {
+    shared_data_fail(shada);
+    return false;
+  }
+  bool ok = true;
+  pid_t self = getpid();
+  cmss_instance_slot_t *slot = &shada->slots[sid];
+  if (slot->owner_pid != self || __atomic_load_n(&slot->endpoint_registered, __ATOMIC_ACQUIRE)) {
+    log_error("slave %d: invalid slot ownership or duplicate endpoint registration pid=%ld owner=%ld",
+              sid, (long)self, (long)slot->owner_pid);
+    ok = false;
+  }
+  for (int j = 0; ok && j < shada->slave_count; ++j) {
+    if (j == sid) continue;
+    const cmss_instance_slot_t *other = &shada->slots[j];
+    if (!__atomic_load_n(&other->endpoint_registered, __ATOMIC_ACQUIRE)) continue;
+    if (other->protocol == protocol && other->port == port && strcmp(other->host, host) == 0) {
+      log_error("slave %d: endpoint conflict proto=%u %s:%u already registered by sid=%d",
+                sid, (unsigned)protocol, host, (unsigned)port, j);
+      ok = false;
+      break;
+    }
+    if (source_port != 0 && (other->source_port == source_port || other->port == source_port)) {
+      log_error("slave %d: source_port %u conflicts with sid=%d", sid, (unsigned)source_port, j);
+      ok = false;
+      break;
+    }
+    if (other->source_port != 0 && other->source_port == port) {
+      log_error("slave %d: port %u conflicts with sid=%d source_port", sid, (unsigned)port, j);
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    slot->protocol = protocol;
+    slot->port = port;
+    slot->source_port = source_port;
+    memset(slot->host, 0, sizeof(slot->host));
+    memcpy(slot->host, host, strlen(host) + 1);
+    __atomic_store_n(&slot->endpoint_registered, 1, __ATOMIC_RELEASE);
+  } else {
+    shared_data_fail(shada);
+  }
+  if (sem_post(&shada->sid_mtx)) {
+    shared_data_fail(shada);
+    ok = false;
+  }
+  return ok;
+}
+
+bool shared_data_is_registered_endpoint(const shared_data_t *shada, uint8_t protocol,
+                                        const char *host, uint16_t port, int *matched_sid) {
+  if (!shada || !host || !host[0] || port == 0 || shada->slave_count < 1 ||
+      shada->slave_count > MAX_PROCESS_CNT) {
+    return false;
+  }
+  for (int i = 0; i < shada->slave_count; ++i) {
+    const cmss_instance_slot_t *slot = &shada->slots[i];
+    if (!__atomic_load_n(&slot->endpoint_registered, __ATOMIC_ACQUIRE)) continue;
+    if (slot->protocol == protocol && slot->port == port && strcmp(slot->host, host) == 0) {
+      if (matched_sid) *matched_sid = i;
+      return true;
+    }
+  }
+  return false;
 }

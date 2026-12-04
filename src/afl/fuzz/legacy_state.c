@@ -204,6 +204,7 @@ u32 poll_wait_msecs = 1;
 u32 socket_timeout_usecs = 1000;
 u8 net_protocol;
 u8* net_ip;
+u8* protocol_name;
 u32 net_port;
 char *response_buf = NULL;
 int response_buf_size = 0; //the size of the whole response buffer

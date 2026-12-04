@@ -97,6 +97,17 @@ ipc_status_t cmss_client_try_fetch(cmss_client_t *c, mss_message_t *msg) {
   ipc_status_t status = ipc_pending_pump(&c->pending, c->shada, true, ipc_now_ms());
   return status == IPC_OK ? IPC_EMPTY : fail(c, status);
 }
+bool cmss_client_register_endpoint(cmss_client_t *c, uint8_t protocol, const char *host,
+                                   uint16_t port, uint16_t source_port) {
+  if (!c || !c->shada) return false;
+  if (!shared_data_register_endpoint(c->shada, c->sid, protocol, host, port, source_port)) {
+    fail(c, IPC_INVALID);
+    return false;
+  }
+  log_info("slave %d registered endpoint proto=%u host=%s port=%u source_port=%u",
+           c->sid, (unsigned)protocol, host, (unsigned)port, (unsigned)source_port);
+  return true;
+}
 bool cmss_client_update_coverage(cmss_client_t *c, const uint8_t *bits) {
   return slave_update_cvg_map(c->cvg_map, bits);
 }

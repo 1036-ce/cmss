@@ -179,8 +179,17 @@ class LocalE2E:
         return launcher
 
     def ready(self):
-        records_path = self.runtime / "launch-state.json"
-        records = json.loads(records_path.read_text()) if records_path.exists() else []
+        conf_path = self.runtime / "cmss-launch.conf"
+        if conf_path.exists():
+            records = []
+            for slot in range(self.args.instances):
+                state_path = self.runtime / f"work{slot}/launched.json"
+                if not state_path.exists():
+                    return None
+                records.append(json.loads(state_path.read_text()))
+        else:
+            records_path = self.runtime / "launch-state.json"
+            records = json.loads(records_path.read_text()) if records_path.exists() else []
         for record in records:
             if process_info(record["pid"])["state"] in "ZTXt":
                 raise RuntimeError(f"Launcher or fuzzer {record['pid']} exited during startup")
@@ -194,7 +203,13 @@ class LocalE2E:
             if not all(key in item for key in ("fuzzer_pid", "execs_done")):
                 return None
             stats.append(item)
-        if len(records) != self.args.instances or {int(s["fuzzer_pid"]) for s in stats} != {r["pid"] for r in records}:
+        if len(records) != self.args.instances:
+            raise RuntimeError("CMSS launch record count mismatch")
+        if conf_path.exists():
+            for sid, (record, stat) in enumerate(zip(records, stats)):
+                if record["slot"] != sid or int(stat["fuzzer_pid"]) != record["pid"]:
+                    raise RuntimeError(f"Instance {sid} identity mismatch between launch slot and fuzzer_stats")
+        elif {int(s["fuzzer_pid"]) for s in stats} != {r["pid"] for r in records}:
             raise RuntimeError("CMSS fuzzer identities do not match the launch records")
         self.result["launch_records"] = records
         return stats
@@ -218,15 +233,52 @@ class LocalE2E:
         with (self.output / "build.log").open("w") as log:
             subprocess.run(command, cwd=self.build, env=env, stdout=log,
                            stderr=subprocess.STDOUT, check=True)
-        launcher = self.prepare()
+        self.prepare()
         if SHM.exists():
             raise Blocked(f"Shared memory appeared before launch: {SHM}; refusing to touch it")
+        conf_path = self.runtime / "cmss-launch.conf"
+        lines = [
+            "[task]",
+            f"instances = {self.args.instances}",
+            "adapter = live555-rtsp",
+            "",
+        ]
+        for slot, port in enumerate(self.result["ports"]):
+            (self.runtime / f"work{slot}").mkdir()
+            lines.extend([
+                f"[instance.{slot}]",
+                "protocol = tcp",
+                "host = 127.0.0.1",
+                f"port = {port}",
+                f"input_dir = input{slot}",
+                f"fuzzer = {self.build / 'target/release/afl-fuzz'}",
+                f"target = {self.runtime / 'testOnDemandRTSPServer'}",
+                f"state_file = work{slot}/launched.json",
+                f"resource = work{slot}",
+                "fuzzer_arg = -P",
+                "fuzzer_arg = RTSP",
+                "fuzzer_arg = -D",
+                "fuzzer_arg = 10000",
+                "fuzzer_arg = -t",
+                "fuzzer_arg = 1000",
+                "fuzzer_arg = -m",
+                "fuzzer_arg = none",
+                "fuzzer_arg = -x",
+                "fuzzer_arg = rtsp.dict",
+                f"target_arg = {port}",
+                "",
+            ])
+        conf_path.write_text("\n".join(lines))
         settings = {"AFL_PATH": str(self.build / "target/release/lib/afl"),
                     "AFL_NO_UI": "1", "AFL_SKIP_CPUFREQ": "1", "AFL_NO_AFFINITY": "1",
                     "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES": "1"}
         env.update(settings)
         self.result["environment"] = settings
-        command = [str(self.build / "target/release/cmss"), str(self.args.instances), str(launcher)]
+        helper = self.build / "target/release/cmss-launch"
+        subprocess.run([str(helper), "--validate", str(conf_path)],
+                       cwd=self.runtime, env=env, check=True)
+        command = [str(self.build / "target/release/cmss"), str(self.args.instances),
+                   str(helper), str(conf_path)]
         self.result["command"] = command
         with (self.runtime / "process.log").open("w") as log:
             self.process = subprocess.Popen(command, cwd=self.runtime, env=env,
@@ -274,7 +326,11 @@ class LocalE2E:
         final = [read_stats(self.runtime / f"fuzzer{sid}/fuzzer_stats") for sid in range(len(pids))]
         final_execs = [int(item["execs_done"]) for item in final]
         markers = (self.runtime / "process.log").read_bytes().count(b"We're done here. Have a nice day!")
-        self.result.update(final_stats=final, final_execs=final_execs, normal_exit_markers=markers)
+        endpoints = [{"slot": r["slot"], "pid": r["pid"], "protocol": r["protocol"],
+                      "host": r["host"], "port": r["port"]} for r in self.result["launch_records"]]
+        imported = [int(item.get("paths_imported", 0)) for item in final]
+        self.result.update(final_stats=final, final_execs=final_execs, normal_exit_markers=markers,
+                           endpoints=endpoints, paths_imported=imported)
         if self.result["exit_code"] != 0 or self.result["forced_cleanup_pids"] or self.result.get("shutdown_timeout"):
             raise RuntimeError("CMSS did not stop normally without forced cleanup")
         if not self.result["shared_memory_released"] or self.result["remaining_live_pids"]:

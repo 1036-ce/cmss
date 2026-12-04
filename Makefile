@@ -27,7 +27,7 @@ COMMON := $(addprefix $(OBJ)/src/cmss/,$(addsuffix .o,$(COMMON_NAMES)))
 NET := $(OBJ)/src/aflnet/aflnet.o
 SLAVE := $(OBJ)/src/cmss/slave.o
 SUPERVISOR := $(OBJ)/src/cmss/supervisor.o
-TOOLS := afl-gcc afl-fuzz afl-replay aflnet-replay afl-showmap afl-tmin afl-gotcpu afl-analyze afl-as cmss worker validate_cvgmap
+TOOLS := afl-gcc afl-fuzz afl-replay aflnet-replay afl-showmap afl-tmin afl-gotcpu afl-analyze afl-as cmss cmss-launch worker validate_cvgmap
 SCRIPTS := afl-plot afl-cmin afl-whatsup
 BINS := $(addprefix $(OUT)/,$(TOOLS) $(SCRIPTS))
 FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
@@ -35,10 +35,22 @@ FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
 all: $(BINS) aliases test_build
 
 .PHONY: test-fuzz
-test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc test-task-resources
+test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc test-task-resources test-network-isolation
 	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
 	$(OUT)/checks/test-cvg-race
 	$(OUT)/checks/test-cvg-finalize
+.PHONY: test-network-isolation
+test-network-isolation: $(OUT)/checks/test-network-isolation $(OUT)/cmss-launch
+	$< $(abspath $(OUT)) $(OUT)/checks
+$(OUT)/checks/test-network-isolation: tests/instrumentation/test-network-isolation.cpp $(OBJ)/tests/instrumentation/test-rtsp-adapter.o $(OBJ)/src/cmss/master.o $(OBJ)/src/afl/fuzz/adapter.o $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ -lcrypto -pthread
+.PHONY: test-network-e2e
+test-network-e2e: $(OUT)/cmss $(OUT)/cmss-launch $(OUT)/afl-fuzz $(OUT)/checks/sync-fuzzer $(OUT)/checks/sync-ipc $(OUT)/checks/rtsp-endpoint-server
+	python3 tests/e2e/test_network_isolation.py --binaries $(OUT) $(NETWORK_ARGS)
+$(OUT)/checks/rtsp-endpoint-server: tests/instrumentation/rtsp-endpoint-server.c $(OUT)/afl-gcc $(OUT)/afl-as aliases
+	@mkdir -p $(@D)
+	AFL_CC=$(CC) AFL_PATH=$(abspath $(LIB)) AFL_QUIET=1 $(OUT)/afl-gcc -O2 -g $< -o $@
 .PHONY: test-seed-sync
 .PHONY: test-task-resources
 .PHONY: test-supervision
@@ -168,6 +180,8 @@ $(OBJ)/%.o: %.cpp $(OBJ)/config
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/cmss: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(SUPERVISOR) $(COMMON)
 	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto
+$(OUT)/cmss-launch: $(OBJ)/src/cmss/launch.o
+	$(CXX) $(LDFLAGS) $^ -o $@
 $(OUT)/afl-fuzz: $(OBJ)/src/afl/afl-fuzz.o $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
 	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
 $(OUT)/worker: $(OBJ)/src/cmss/worker.o $(NET) $(COMMON) $(SLAVE)

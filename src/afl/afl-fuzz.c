@@ -41,6 +41,11 @@ int main(int argc, char** argv) {
 
 
   fuzz_parse_options(argc,argv,&extras_dir);
+  cmss_adapter_init(getenv(CMSS_ADAPTER_ENV), (const char *)protocol_name, net_protocol);
+  if (!cmss_client_register_endpoint(&client, net_protocol, (const char *)net_ip,
+                                     (uint16_t)net_port, (uint16_t)local_port)) {
+    FATAL("Endpoint registration conflict");
+  }
 
   setup_signal_handlers();
   check_asan_opts();

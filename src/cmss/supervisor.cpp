@@ -1,5 +1,6 @@
 #include "supervisor.h"
 extern "C" {
+#include "cmss_config.h"
 #include "ipc.h"
 #include "log.h"
 }
@@ -12,6 +13,7 @@ extern "C" {
 #include <poll.h>
 #include <dirent.h>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -94,6 +96,17 @@ bool process_supervisor::launch(char *file,char **argv) {
     fail("block startup signals");
     return false;
   }
+  int slot=static_cast<int>(children.size());
+  const char *prev_slot_ptr=getenv(CMSS_INSTANCE_ENV);
+  bool had_prev_slot=(prev_slot_ptr!=nullptr);
+  std::string prev_slot=had_prev_slot?prev_slot_ptr:"";
+  std::string slot_str=std::to_string(slot);
+  if(setenv(CMSS_INSTANCE_ENV,slot_str.c_str(),1)){
+    for(int fd:{errors[0],errors[1],gate[0],gate[1]}) close(fd);
+    sigprocmask(SIG_SETMASK,&old,nullptr);
+    fail("set instance index environment");
+    return false;
+  }
   pid_t pid=fork();int error=errno;
   if(!pid){
     close(errors[0]);close(gate[1]);
@@ -105,12 +118,14 @@ bool process_supervisor::launch(char *file,char **argv) {
     if(sigprocmask(SIG_SETMASK,&old,nullptr))child_error(errors[1],1,errno);
     execv(file,argv);child_error(errors[1],3,errno);
   }
+  if(had_prev_slot)setenv(CMSS_INSTANCE_ENV,prev_slot.c_str(),1);
+  else unsetenv(CMSS_INSTANCE_ENV);
   close(errors[1]);close(gate[0]);
   if(pid<0){
     close(errors[0]);close(gate[1]);sigprocmask(SIG_SETMASK,&old,nullptr);
     log_error("master: fork failed: %s",strerror(error));failed_=true;return false;
   }
-  bool registered=track(pid,controller,children.size());
+  bool registered=track(pid,controller,slot);
   identity id{};inspect(pid,id);
   children.push_back(fuzzer_process{pid,id.start,errors[0]});no_children=false;
   if(!registered){
@@ -126,7 +141,7 @@ bool process_supervisor::launch(char *file,char **argv) {
     if(sent!=1)fail("release startup gate");
   }
   close(gate[1]);
-  log_info("master: launched pid=%ld start=%llu exec_pending=1",(long)pid,(unsigned long long)id.start);
+  log_info("master: launched slot=%d pid=%ld start=%llu exec_pending=1",slot,(long)pid,(unsigned long long)id.start);
   return !failed_;
 }
 void process_supervisor::read_exec(fuzzer_process &child) {

@@ -1,5 +1,32 @@
 #include "internal.h"
 
+static bool parse_archive_provenance(const char *path, u32 *seed_id_out, int *from_sid_out) {
+  if (!path) return false;
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  unsigned long seed_id = 0;
+  int from_sid = -1;
+  if (sscanf(base, "seed:%lu,from:%d,", &seed_id, &from_sid) != 2 || from_sid < 0) return false;
+  *seed_id_out = (u32)seed_id;
+  *from_sid_out = from_sid;
+  return true;
+}
+
+static void record_import_meta(const char *local_path, const char *archive_path,
+                               int from_sid, const char *adapter, u32 rewrites,
+                               const char *host, u32 port) {
+  if (!out_dir || !local_path || !archive_path) return;
+  u8 *meta_path = alloc_printf("%s/cmss_import_meta.log", out_dir);
+  int fd = open((const char *)meta_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (fd >= 0) {
+    dprintf(fd, "local=%s archive=%s from_sid=%d adapter=%s rewrites=%u endpoint=%s:%u\n",
+            local_path, archive_path, from_sid, adapter, rewrites,
+            host ? host : "", port);
+    close(fd);
+  }
+  ck_free(meta_path);
+}
+
 /* Import a bounded snapshot. The source queue file may disappear after open;
    constructing messages from these same bytes avoids reopening another file. */
 void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
@@ -7,6 +34,8 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
   int fd = -1;
   u8 *bytes = NULL;
   region_t *regions = NULL;
+  cmss_adapted_seed_t adapted = {0};
+  adapted.source_endpoint_sid = -1;
   kl_lms_t *imported = NULL;
   u32 count = 0;
   bool active = false;
@@ -16,6 +45,9 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
   int old_response_size = response_buf_size;
   u32 old_sent = messages_sent;
   u8 old_sync = corpus_read_or_sync;
+  u8 *old_syncing_party = syncing_party;
+  u32 old_syncing_case = syncing_case;
+  u8 party_buf[64];
 
   if (stop_soon) return;
   if (msg->len != sizeof(seed)) {
@@ -69,11 +101,24 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
       goto cleanup;
     }
   }
+
+  const char *proto = protocol_name ? (const char *)protocol_name
+                                    : (extract_requests == &extract_requests_rtsp ? "RTSP" : NULL);
+  char reject_reason[256] = {0};
+  if (!cmss_adapt_seed_for_import(client.shada, client.sid, net_protocol,
+                                  (const char *)net_ip, (uint16_t)net_port,
+                                  bytes, length, regions, count, cmss_adapter_mode, proto,
+                                  &adapted, reject_reason, sizeof(reject_reason))) {
+    log_warn("slave %d: reject sync seed %s: %s", client.sid,
+             seed.seed_file_name, reject_reason[0] ? reject_reason : "unmigratable seed");
+    goto cleanup;
+  }
+
   imported = kl_init(lms);
-  for (u32 i = 0; i < count; ++i) {
+  for (u32 i = 0; i < adapted.region_count; ++i) {
     message_t *message = ck_alloc(sizeof(*message));
-    message->msize = regions[i].end_byte - regions[i].start_byte + 1;
-    message->mdata = ck_memdup(bytes + regions[i].start_byte, message->msize);
+    message->msize = adapted.regions[i].end_byte - adapted.regions[i].start_byte + 1;
+    message->mdata = ck_memdup(adapted.bytes + adapted.regions[i].start_byte, message->msize);
     *kl_pushp(lms, imported) = message;
   }
 
@@ -83,16 +128,36 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
   response_buf_size = 0;
   messages_sent = 0;
   corpus_read_or_sync = 2;
+  u32 parsed_seed_id = 0;
+  int parsed_from_sid = adapted.source_endpoint_sid;
+  if (parse_archive_provenance(seed.seed_file_name, &parsed_seed_id, &parsed_from_sid)) {
+    snprintf((char *)party_buf, sizeof(party_buf), "cmss_fuzzer%d", parsed_from_sid);
+    syncing_party = party_buf;
+    syncing_case = parsed_seed_id;
+  } else {
+    syncing_party = NULL;
+    syncing_case = 0;
+  }
   active = true;
   if (!stop_soon) {
     u8 fault = run_target(argv, exec_tmout);
     if (!stop_soon && fault == FAULT_ERROR)
       log_error("slave %d: sync seed execution failed: %s", client.sid, seed.seed_file_name);
     if (!stop_soon && fault != FAULT_ERROR && messages_sent) {
-      u8 accepted = save_if_interesting(argv, bytes, length, fault);
+      u8 accepted = save_if_interesting(argv, adapted.bytes, adapted.len, fault);
       queued_imported += accepted;
       log_info("slave %d: import seed %s accepted=%u paths_imported=%u",
                client.sid, seed.seed_file_name, accepted, queued_imported);
+      if (accepted) {
+        const char *local_name = queue_top && queue_top->fname ? (const char *)queue_top->fname : "";
+        const char *adapter_label = cmss_adapter_name();
+        record_import_meta(local_name, seed.seed_file_name, parsed_from_sid,
+                           adapter_label, adapted.rewrites,
+                           (const char *)net_ip, net_port);
+        log_info("slave %d: import provenance local=%s archive=%s from_sid=%d adapter=%s rewrites=%u endpoint=%s:%u",
+                 client.sid, local_name, seed.seed_file_name, parsed_from_sid,
+                 adapter_label, adapted.rewrites, net_ip ? (const char *)net_ip : "", net_port);
+      }
     }
   }
 
@@ -105,9 +170,12 @@ cleanup:
     response_buf_size = old_response_size;
     messages_sent = old_sent;
     corpus_read_or_sync = old_sync;
+    syncing_party = old_syncing_party;
+    syncing_case = old_syncing_case;
     kl_messages = old_messages;
   }
   if (imported) delete_kl_messages(imported);
+  cmss_adapted_seed_free(&adapted);
   ck_free(regions);
   ck_free(bytes);
   if (fd >= 0) close(fd);

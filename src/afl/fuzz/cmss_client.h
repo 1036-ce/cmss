@@ -32,6 +32,8 @@ typedef struct {
   int failed;
 } cmss_client_t;
 ipc_status_t cmss_client_connect(cmss_client_t *);
+bool cmss_client_register_endpoint(cmss_client_t *, uint8_t protocol, const char *host,
+                                   uint16_t port, uint16_t source_port);
 ipc_status_t cmss_client_try_fetch(cmss_client_t *, mss_message_t *);
 bool cmss_client_update_coverage(cmss_client_t *, const uint8_t *);
 ipc_status_t cmss_client_send_seed(cmss_client_t *, const seed_info_t *);

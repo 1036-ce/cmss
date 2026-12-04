@@ -15,6 +15,7 @@
 */
 
 #include "internal.h"
+#include <poll.h>
 
 /* system() ignores SIGINT in the caller while waiting. Keep the fuzzer's
    handlers active so CMSS can stop it even during per-request cleanup. */
@@ -99,7 +100,7 @@ int send_over_network()
     local_serv_addr.sin_addr.s_addr = INADDR_ANY;
     local_serv_addr.sin_port = htons(local_port);
 
-    local_serv_addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    local_serv_addr.sin_addr.s_addr = inet_addr(net_ip);
     if (bind(sockfd, (struct sockaddr*) &local_serv_addr, sizeof(struct sockaddr_in)))  {
       FATAL("Unable to bind socket on local source port");
     }
@@ -112,6 +113,22 @@ int send_over_network()
       if (stop_soon || child_timed_out) {
         close(sockfd);
         return 0;
+      }
+      if (dumb_mode == 1 || no_forkserver) {
+        siginfo_t info;
+        memset(&info, 0, sizeof(info));
+        if (child_pid > 0 &&
+            waitid(P_PID, child_pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+            info.si_pid == child_pid) {
+          close(sockfd);
+          return 1;
+        }
+      } else if (fsrv_st_fd >= 0) {
+        struct pollfd pfd = {.fd = fsrv_st_fd, .events = POLLIN};
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+          close(sockfd);
+          return 1;
+        }
       }
       if (connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) == 0) break;
       usleep(1000);

@@ -93,14 +93,21 @@ def run(args,root,mode):
         if mode=="wait-stuck":
             if not shared.exists() or not (root/".cmss-task.lock").exists():raise RuntimeError("unreaped task resources were not retained")
         if not args.legacy:
-            bitmap=root/("cvg_map" if success else "cvg_map.partial")
-            other=root/("cvg_map.partial" if success else "cvg_map")
-            if not bitmap.is_file() or other.exists():raise RuntimeError("unexpected coverage export outcome")
-            if success and bitmap.read_bytes()[0]!=252:raise RuntimeError("incomplete merged coverage on normal stop")
-            if mode=="archive-error":
-                logs=(root/"master.log").read_text()
-                if "open sync seed missing-seed-file failed" not in logs or "IPC service failed" not in logs or "fuzzing done complete=0" not in logs:
-                    raise RuntimeError("archive error did not record both cause and cleanup result")
+            if mode == "exec-missing":
+                for name in ("cvg_map", "cvg_map.partial", "master", "master.log", ".cmss-task.lock"):
+                    if (root / name).exists():
+                        raise RuntimeError("Missing executable preflight created outputs")
+                if "invalid child executable" not in (root / "process.log").read_text():
+                    raise RuntimeError("Missing executable preflight has no diagnostic")
+            else:
+                bitmap=root/("cvg_map" if success else "cvg_map.partial")
+                other=root/("cvg_map.partial" if success else "cvg_map")
+                if not bitmap.is_file() or other.exists():raise RuntimeError("unexpected coverage export outcome")
+                if success and bitmap.read_bytes()[0]!=252:raise RuntimeError("incomplete merged coverage on normal stop")
+                if mode=="archive-error":
+                    logs=(root/"master.log").read_text()
+                    if "open sync seed missing-seed-file failed" not in logs or "IPC service failed" not in logs or "fuzzing done complete=0" not in logs:
+                        raise RuntimeError("archive error did not record both cause and cleanup result")
         if mode in ("crash-tree","cleanup-stuck","hung-tree","wait-stuck") and not 12<=result["seconds"]<20:raise RuntimeError("shutdown grace/escalation bound not exercised")
         for pid in owned:
             try:

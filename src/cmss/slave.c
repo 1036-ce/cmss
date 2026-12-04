@@ -46,6 +46,11 @@ static bool parse_instance_index(const char *env, int slave_count, int *out) {
 }
 
 int get_sid(shared_data_t *shada) {
+  if (!shada || shada->slave_count < 1 || shada->slave_count > MAX_PROCESS_CNT ||
+      shada->header.instance_count != (uint32_t)shada->slave_count) {
+    if (shada) shared_data_fail(shada);
+    return -1;
+  }
   const char *env = getenv(CMSS_INSTANCE_ENV);
   bool has_explicit = (env != NULL);
   int requested = -1;
@@ -88,6 +93,10 @@ int get_sid(shared_data_t *shada) {
     } else {
       log_error("slave: no free instance slot available count=%d", shada->slave_count);
     }
+  }
+  if (sid >= 0 && sid < shada->slave_count) {
+    __atomic_fetch_add(&shada->registered_instances, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&shada->metrics[sid].last_activity_ms, ipc_now_ms(), __ATOMIC_RELEASE);
   }
   if (sem_post(&shada->sid_mtx) || sid < 0 || sid >= shada->slave_count) {
     shared_data_fail(shada); return -1;

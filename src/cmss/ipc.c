@@ -19,6 +19,7 @@ ipc_status_t ipc_try_lock(sem_t *lock) {
 ipc_status_t ipc_queue_init(ipc_queue_t *q, int capacity) {
   if (capacity <= (int)sizeof(int) + 1) return IPC_INVALID;
   q->head = q->tail = q->failed = 0; q->capacity = capacity;
+  __atomic_store_n(&q->high_water, 0, __ATOMIC_RELAXED);
   return sem_init(&q->mutex, 1, 1) ? IPC_ERROR : IPC_OK;
 }
 static int used(const ipc_queue_t *q) { return (q->tail - q->head + q->capacity) % q->capacity; }
@@ -40,7 +41,13 @@ ipc_status_t ipc_queue_push(ipc_queue_t *q, char *storage, const void *data, int
   if (status != IPC_OK) return status;
   if (!valid(q)) status = IPC_INVALID;
   else if (len + (int)sizeof(int) > q->capacity - 1 - used(q)) status = IPC_FULL;
-  else { copy_in(q, storage, &len, sizeof(len)); copy_in(q, storage, data, len); }
+  else {
+    copy_in(q, storage, &len, sizeof(len)); copy_in(q, storage, data, len);
+    int cur = used(q);
+    if (cur > __atomic_load_n(&q->high_water, __ATOMIC_RELAXED)) {
+      __atomic_store_n(&q->high_water, cur, __ATOMIC_RELEASE);
+    }
+  }
   if (sem_post(&q->mutex)) return IPC_ERROR;
   return status;
 }
@@ -69,4 +76,7 @@ int ipc_queue_size(ipc_queue_t *q) {
   int size = valid(q) ? used(q) : -1;
   if (sem_post(&q->mutex)) return -1;
   return size;
+}
+int ipc_queue_high_water(const ipc_queue_t *q) {
+  return q ? __atomic_load_n(&q->high_water, __ATOMIC_ACQUIRE) : -1;
 }

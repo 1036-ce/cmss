@@ -9,13 +9,16 @@
 void shared_data_init(const int slave_cnt, shared_data_t* shada) {
   memset(&shada->header, 0, sizeof(shada->header));
   memset(shada->slots, 0, sizeof(shada->slots));
+  memset(shada->metrics, 0, sizeof(shada->metrics));
   shada->sid = 0;
   shada->slave_count = slave_cnt;
   shada->ipc_failed = shada->stopping = 0;
+  __atomic_store_n(&shada->registered_instances, 0u, __ATOMIC_RELAXED);
   for (int i = 0; i < MAX_PROCESS_CNT; ++i) {
     __atomic_store_n(&shada->coverage_finalized[i], 0, __ATOMIC_RELAXED);
   }
   if (slave_cnt < 1 || slave_cnt > MAX_PROCESS_CNT) { shared_data_fail(shada); return; }
+  shada->header.instance_count = (uint32_t)slave_cnt;
   if (sem_init(&shada->sid_mtx, 1, 1)) shared_data_fail(shada);
   for (int i = 0; i < slave_cnt; ++i) {
     if (ring_buf_init(&shada->ring_bufs[i]) != IPC_OK) shared_data_fail(shada);
@@ -47,7 +50,8 @@ const char *shared_data_error(const shared_data_t *s, size_t size, const char *e
   if (s->header.magic != CMSS_SHARED_MAGIC) return "shared magic mismatch";
   if (s->header.version != CMSS_SHARED_VERSION || s->header.header_size != sizeof(shared_header_t)) return "shared version mismatch";
   if (s->header.total_size != size) return "shared total length mismatch";
-  if (s->header.creator <= 0 || s->slave_count < 1 || s->slave_count > MAX_PROCESS_CNT) return "shared identity/count invalid";
+  if (s->header.creator <= 0 || s->slave_count < 1 || s->slave_count > MAX_PROCESS_CNT ||
+      s->header.instance_count != (uint32_t)s->slave_count) return "shared identity/count invalid";
   for (unsigned i = 0; i < 32; ++i)
     if (!strchr("0123456789abcdef", s->header.task_id[i]) || !s->header.task_id[i]) return "shared task identity invalid";
   if (s->header.task_id[32] || (expected && strcmp(expected, s->header.task_id))) return "shared task identity mismatch";
@@ -63,6 +67,7 @@ void shared_data_fail(shared_data_t *shada) { __atomic_store_n(&shada->ipc_faile
 bool shared_data_failed(const shared_data_t *shada) { return __atomic_load_n(&shada->ipc_failed, __ATOMIC_ACQUIRE); }
 
 void shared_data_dtor(const int slave_cnt, shared_data_t* shada) {
+  if (!shada || slave_cnt < 1 || slave_cnt > MAX_PROCESS_CNT) return;
   sem_destroy(&shada->sid_mtx);
   for (int i = 0; i < slave_cnt; ++i) {
     ring_buf_dtor(&shada->ring_bufs[i]);

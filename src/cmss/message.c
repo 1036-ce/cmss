@@ -14,7 +14,8 @@ int message_real_length(const mss_message_t *msg) {
 
 ipc_status_t message_validate(const mss_message_t *msg, int frame_length, int count) {
   if (count < 1 || count > MAX_PROCESS_CNT || frame_length < (int)offsetof(mss_message_t, data) ||
-      frame_length != message_real_length(msg) || !msg->request_id) return IPC_INVALID;
+      frame_length != message_real_length(msg) || !msg->request_id ||
+      msg->origin_sid < -1 || msg->origin_sid >= count) return IPC_INVALID;
   bool from_slave = msg->from >= 0 && msg->from < count && msg->to == -1;
   bool from_master = msg->from == -1 && msg->to >= 0 && msg->to < count;
   switch (msg->cmd) {

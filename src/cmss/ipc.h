@@ -22,9 +22,10 @@ ipc_status_t ipc_try_lock(sem_t *lock);
 #define CMSS_RETRY_MS 100u
 typedef struct {
   sem_t mutex;
-  int head, tail, capacity, failed;
+  int head, tail, capacity, failed, high_water;
 } ipc_queue_t;
 ipc_status_t ipc_queue_init(ipc_queue_t *q, int capacity);
 ipc_status_t ipc_queue_push(ipc_queue_t *q, char *storage, const void *data, int len);
 ipc_status_t ipc_queue_pop(ipc_queue_t *q, const char *storage, void *data, size_t capacity, int *len);
 int ipc_queue_size(ipc_queue_t *q);
+int ipc_queue_high_water(const ipc_queue_t *q);

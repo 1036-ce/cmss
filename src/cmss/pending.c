@@ -24,21 +24,27 @@ ipc_status_t ipc_pending_add(ipc_pending_t *p, int peer, const mss_message_t *ms
         return IPC_OK;
   }
   if (p->bytes > p->budget || sizeof(ipc_item_t) > p->budget - p->bytes) {
+    ++p->dropped_or_failed;
     log_error("IPC budget-exhausted peer=%d request=%llu bytes=%zu budget=%zu", peer,
               (unsigned long long)msg->request_id, p->bytes, p->budget);
     return IPC_BUDGET;
   }
   ipc_item_t *item = calloc(1, sizeof(*item));
-  if (!item) return IPC_ERROR;
+  if (!item) { ++p->dropped_or_failed; return IPC_ERROR; }
   item->message = *msg; item->created = now; item->ack = ack;
   item->timeout = timeout_ms ? timeout_ms : p->timeout_ms;
   if (p->tail[peer]) p->tail[peer]->next = item; else p->head[peer] = item;
   p->tail[peer] = item; p->bytes += sizeof(*item);
+  ++p->pending_items;
+  if (ack != HELLO) ++p->pending_ack_count;
+  if (p->bytes > p->bytes_high_water) p->bytes_high_water = p->bytes;
   return IPC_OK;
 }
 static void erase(ipc_pending_t *p, int peer, ipc_item_t **link, ipc_item_t *previous) {
   ipc_item_t *item = *link; *link = item->next;
   if (p->tail[peer] == item) p->tail[peer] = previous;
+  if (p->pending_items > 0) --p->pending_items;
+  if (item->ack != HELLO && p->pending_ack_count > 0) --p->pending_ack_count;
   free(item); p->bytes -= sizeof(*item);
 }
 void ipc_pending_ack(ipc_pending_t *p, int peer, cmd_t ack, uint64_t request_id) {
@@ -57,6 +63,7 @@ ipc_status_t ipc_pending_pump(ipc_pending_t *p, shared_data_t *shared, bool upst
     while (*link && attempts < 16) {
       ipc_item_t *item = *link;
       if (now - item->created >= item->timeout) {
+        ++p->dropped_or_failed;
         log_error("IPC timeout peer=%d request=%llu cmd=%d age_ms=%llu", peer,
                   (unsigned long long)item->message.request_id, item->message.cmd,
                   (unsigned long long)(now - item->created));
@@ -66,18 +73,40 @@ ipc_status_t ipc_pending_pump(ipc_pending_t *p, shared_data_t *shared, bool upst
         previous = item; link = &item->next; continue;
       }
       ++attempts;
+      bool was_sent = item->sent;
+      if (!was_sent && upstream) item->message.enqueued_ms = now;
       int length = message_real_length(&item->message);
       ipc_status_t status = upstream ?
         msg_queue_push_msg(&shared->msg_que, (char *)&item->message, length) :
         ring_buf_push_msg(&shared->ring_bufs[peer], (char *)&item->message, length);
       if (status == IPC_BUSY || status == IPC_FULL) break;
-      if (status != IPC_OK) return status;
+      if (status != IPC_OK) { ++p->dropped_or_failed; return status; }
+      ++p->msgs_sent;
+      if (was_sent) ++p->retries;
       item->sent = true; item->last_sent = now;
       if (item->ack == HELLO) erase(p, peer, link, previous);
       else { previous = item; link = &item->next; }
     }
   }
   return IPC_OK;
+}
+uint64_t ipc_pending_next_wake_ms(const ipc_pending_t *p, uint64_t now) {
+  if (!p || !p->bytes) return UINT64_MAX;
+  uint64_t min_wait = UINT64_MAX;
+  for (int peer = 0; peer < MAX_PROCESS_CNT; ++peer) {
+    for (ipc_item_t *item = p->head[peer]; item; item = item->next) {
+      uint64_t wait_ms;
+      if (!item->sent) {
+        /* Back off briefly when IPC_FULL/IPC_BUSY prevented immediate send. */
+        wait_ms = 10;
+      } else {
+        uint64_t elapsed = now >= item->last_sent ? (now - item->last_sent) : 0;
+        wait_ms = elapsed >= CMSS_RETRY_MS ? 1 : (CMSS_RETRY_MS - elapsed);
+      }
+      if (wait_ms < min_wait) min_wait = wait_ms;
+    }
+  }
+  return min_wait;
 }
 void ipc_pending_clear(ipc_pending_t *p) {
   for (int peer = 0; peer < MAX_PROCESS_CNT; ++peer)

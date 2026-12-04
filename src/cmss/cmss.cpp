@@ -7,10 +7,15 @@
 
 static volatile sig_atomic_t stop_signal;
 static void handle_stop(int sig) { if (!stop_signal) stop_signal = sig; }
+static void handle_child(int sig) { (void)sig; }
 static bool sig_setup() {
   struct sigaction action{}; action.sa_handler = handle_stop; action.sa_flags = SA_RESTART;
   sigemptyset(&action.sa_mask);
   for (int sig : {SIGINT, SIGTERM, SIGHUP}) if (sigaction(sig, &action, nullptr)) return false;
+  struct sigaction child_action{}; child_action.sa_handler = handle_child;
+  child_action.sa_flags = SA_NOCLDSTOP | SA_RESTART;
+  sigemptyset(&child_action.sa_mask);
+  if (sigaction(SIGCHLD, &child_action, nullptr)) return false;
   return true;
 }
 
@@ -67,47 +72,79 @@ static int finish_shutdown(int count, shared_data_t *shared, shm_info_t *mapping
   if (!exported) { log_error("master: coverage export failed file=%s: %s", output, strerror(errno)); complete = false; }
   else log_info("master: coverage saved file=%s complete=%d", output, complete);
   if (temporary_owned && unlink(temporary.c_str())) { log_error("master: remove own coverage temporary failed"); complete = false; }
-  if (processes.empty()) shared_data_dtor(count, shared);
-  else { mapping->retain = true; log_error("master: skipping shared semaphore destruction for unreaped descendants"); }
+  if (processes.empty()) {
+    session.log_metrics_summary(processes, true);
+    shared_data_dtor(count, shared);
+  }
+  else {
+    session.log_metrics_summary(processes, true);
+    mapping->retain = true;
+    log_error("master: skipping shared semaphore destruction for unreaped descendants");
+  }
   if (!shm_dtor(mapping)) { log_error("master: shared object cleanup failed"); complete = false; }
   log_info("master: fuzzing done complete=%d", complete);
   return complete ? 0 : 1;
 }
 
 static int server(int count, shared_data_t *shared, shm_info_t *mapping, process_supervisor &processes) {
+  uint64_t summary_interval = cmss_summary_interval_ms();
   log_info("master: fuzzing start");
+  log_info("master: idle wait strategy=sem_clockwait max_wait_ms=%u summary_interval_ms=%llu",
+           CMSS_IDLE_WAIT_MS, (unsigned long long)summary_interval);
   master_session session(shared);
   if (session.start() != IPC_OK) shared_data_fail(shared);
+  uint64_t next_summary = ipc_now_ms() + summary_interval;
   for (;;) {
     processes.poll();
     if (stop_signal || processes.failed() || shared_data_failed(shared) || processes.children.size() != (size_t)count)
       return finish_shutdown(count, shared, mapping, processes, session);
-    ipc_status_t status = session.service();
+    uint64_t seq_before = __atomic_load_n(&shared->msg_que.push_seq, __ATOMIC_SEQ_CST);
+    bool did_work = false;
+    ipc_status_t status = session.service(&did_work);
     if (status != IPC_OK) {
       log_error("master: IPC service failed: %s", ipc_status_name(status)); shared_data_fail(shared);
     }
-    usleep(1000);
+    uint64_t now = ipc_now_ms();
+    if (now >= next_summary) {
+      session.log_metrics_summary(processes, false);
+      next_summary = now + summary_interval;
+    }
+    if (!did_work && !stop_signal && !processes.failed() && !shared_data_failed(shared)) {
+      uint64_t wait_ms = CMSS_IDLE_WAIT_MS;
+      uint64_t until_summary = next_summary > now ? (next_summary - now) : 0;
+      if (until_summary < wait_ms) wait_ms = until_summary;
+      uint64_t pending_wake = ipc_pending_next_wake_ms(&session.pending, now);
+      if (pending_wake < wait_ms) wait_ms = pending_wake;
+      if (wait_ms > 0) msg_queue_wait(&shared->msg_que, seq_before, static_cast<uint32_t>(wait_ms));
+    }
   }
 }
 
 int main(int argc, char **argv) {
   if (argc < 3) { fprintf(stderr, "Usage: cmss <instances> <launcher> [arguments...]\n"); return 1; }
-  char *end; errno = 0; long parsed = strtol(argv[1], &end, 10);
-  if (errno || *end || parsed < 1 || parsed > MAX_PROCESS_CNT) {
-    fprintf(stderr, "CMSS instances must be 1..%d\n", MAX_PROCESS_CNT); return 1;
+  int count = 0;
+  if (!parse_instance_count(argv[1], &count)) {
+    fprintf(stderr, "CMSS instances must be strict decimal 1..%d\n", MAX_PROCESS_CNT);
+    return 1;
   }
-  int count = parsed;
   const char *name = cmss_shm_name();
   if (!name) { perror("CMSS invalid CMSS_SHM_NAME"); return 1; }
-  if (!sig_setup()) { perror("CMSS setup stop signals"); return 1; }
+  std::string resolve_error;
+  char *file = resolve_executable_path(argv[2], &resolve_error);
+  if (!file) {
+    fprintf(stderr, "CMSS invalid child executable '%s': %s\n", argv[2], resolve_error.c_str());
+    return 1;
+  }
+  if (!sig_setup()) { perror("CMSS setup stop signals"); free(file); return 1; }
   task_root_guard root;
-  if (!root.acquire(count)) return 1;
+  if (!root.acquire(count)) { free(file); return 1; }
   process_supervisor processes(&stop_signal);
-  if (!processes.enable() || stop_signal) return 1;
+  if (!processes.enable() || stop_signal) { free(file); return 1; }
   shm_info_t mapping;
   if (!shm_init(name, sizeof(shared_data_t), &mapping)) {
     int error = errno; fprintf(stderr, "CMSS create shared object %s failed: %s\n", name, strerror(error));
     if (error == EEXIST) shm_describe(name);
+    free(file);
     return 1;
   }
   auto *shared = (shared_data_t *)mapping.data;
@@ -117,18 +154,16 @@ int main(int argc, char **argv) {
     fprintf(stderr, "CMSS shared task identity initialization failed\n");
     if (!shared_data_failed(shared)) shared_data_dtor(count, shared);
     shm_dtor(&mapping);
+    free(file);
     return 1;
   }
   if (!log_init() || !master_dir_init()) {
-    perror("CMSS create task outputs"); shared_data_dtor(count, shared); shm_dtor(&mapping); return 1;
+    perror("CMSS create task outputs"); shared_data_dtor(count, shared); shm_dtor(&mapping); free(file); return 1;
   }
   log_info("master: task=%s creator=%ld shm=%s cwd_device=%llu cwd_inode=%llu", shared->header.task_id,
             (long)getpid(), name, (unsigned long long)shared->header.root_device, (unsigned long long)shared->header.root_inode);
-  char *file = get_slave_path(argc, argv);
-  int resolve_error = errno;
   char **arguments = gen_slave_argv(argc, argv);
-  if (!file) { log_error("master: cannot resolve child executable: %s", strerror(resolve_error)); processes.fail("resolve child executable"); }
-  for (int i = 0; file && i < count && !stop_signal && !processes.failed(); ++i) {
+  for (int i = 0; i < count && !stop_signal && !processes.failed(); ++i) {
     if (!processes.launch(file, arguments)) break;
     processes.poll();
   }

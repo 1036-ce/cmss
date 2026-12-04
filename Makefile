@@ -35,10 +35,19 @@ FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
 all: $(BINS) aliases test_build
 
 .PHONY: test-fuzz
-test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc test-task-resources test-network-isolation
+test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc test-task-resources test-network-isolation test-bounds-metrics
 	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
 	$(OUT)/checks/test-cvg-race
 	$(OUT)/checks/test-cvg-finalize
+.PHONY: test-bounds-metrics
+test-bounds-metrics: $(OUT)/checks/test-bounds-metrics $(OUT)/cmss $(OUT)/checks/shutdown-client
+	$< $(abspath $(OUT)) $(OUT)/checks
+$(OUT)/checks/test-bounds-metrics: tests/instrumentation/test-bounds-metrics.cpp $(OBJ)/src/cmss/master.o $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ -lcrypto -pthread
+.PHONY: test-observability-e2e
+test-observability-e2e: $(OUT)/cmss $(OUT)/cmss-launch $(OUT)/checks/shutdown-client $(OUT)/checks/sync-fuzzer $(OUT)/checks/sync-ipc $(OUT)/checks/rtsp-endpoint-server
+	python3 tests/e2e/test_observability_e2e.py --binaries $(OUT) $(OBS_ARGS)
 .PHONY: test-network-isolation
 test-network-isolation: $(OUT)/checks/test-network-isolation $(OUT)/cmss-launch
 	$< $(abspath $(OUT)) $(OUT)/checks

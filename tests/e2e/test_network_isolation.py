@@ -332,11 +332,21 @@ def run_case(args, root, mode):
             elif mode == "duplicate-sid-registration":
                 conf_arg = write_launch_conf(runtime, 2, "live555-rtsp", [p0, p1], fuzzer_bin, server)
                 dup_launcher = runtime / "dup-launcher.py"
+                cmd1 = [
+                    str(fuzzer_bin), "-i", "input1", "-N", f"tcp://127.0.0.1/{p1}",
+                    "-P", "RTSP", "-D", "10000", "-t", "1000", "-m", "none",
+                    str(server), "127.0.0.1", str(p1), "wire1",
+                ]
                 dup_launcher.write_text(
                     "#!/usr/bin/env python3\n"
                     "import os, sys\n"
-                    f"os.environ['CMSS_INSTANCE_INDEX'] = '0'\n"
-                    f"os.execv({str(helper)!r}, [{str(helper)!r}, sys.argv[1]])\n"
+                    "orig = os.environ.get('CMSS_INSTANCE_INDEX')\n"
+                    "os.environ['CMSS_INSTANCE_INDEX'] = '0'\n"
+                    "if orig == '0':\n"
+                    f"    os.execv({str(helper)!r}, [{str(helper)!r}, sys.argv[1]])\n"
+                    "else:\n"
+                    "    os.environ['CMSS_PROTOCOL_ADAPTER'] = 'live555-rtsp'\n"
+                    f"    os.execv({cmd1[0]!r}, {cmd1!r})\n"
                 )
                 dup_launcher.chmod(0o700)
                 launcher_bin = dup_launcher

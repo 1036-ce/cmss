@@ -11,6 +11,10 @@ typedef struct {
   int num;   // for test
   int len;
   uint64_t request_id;
+  uint64_t created_ms;
+  uint64_t enqueued_ms;
+  uint64_t master_done_ms;
+  int origin_sid;
   char data[MESSAGE_SIZE];
 } mss_message_t;
 

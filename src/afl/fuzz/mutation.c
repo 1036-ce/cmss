@@ -139,13 +139,16 @@ u8 common_fuzz_stuff_orig(char** argv, u8* out_buf, u32 len) {
 
   // if update global coverage map success, then sync this seed
   if (is_interesting) {
+    uint64_t discovered_ms = ipc_now_ms();
+    cmss_client_record_discovery(&client, is_interesting);
     if (cmss_client_update_coverage(&client, virgin_bits)) {
       seed_info_t seed_info;
       seed_info_set_file_name((char *)queue_top->fname, strlen((char *)queue_top->fname), &seed_info);
-      if (cmss_client_send_seed(&client, &seed_info) != IPC_OK) {
+      if (cmss_client_send_seed_at(&client, &seed_info, discovered_ms) != IPC_OK) {
         stop_soon = 1; return 1;
       }
-      log_info("slave %d: send SYNC_SEED to master, send_file_name: %s", client.sid, seed_info.seed_file_name);
+      log_info("slave %d: send SYNC_SEED to master request=%llu send_file_name=%s",
+               client.sid, (unsigned long long)client.next_request, seed_info.seed_file_name);
     }
     else {
       log_info("slave %d: current virgin_bits can not update global coverage map", client.sid);

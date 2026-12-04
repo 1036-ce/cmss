@@ -37,6 +37,12 @@ bool cmss_client_register_endpoint(cmss_client_t *, uint8_t protocol, const char
 ipc_status_t cmss_client_try_fetch(cmss_client_t *, mss_message_t *);
 bool cmss_client_update_coverage(cmss_client_t *, const uint8_t *);
 ipc_status_t cmss_client_send_seed(cmss_client_t *, const seed_info_t *);
+ipc_status_t cmss_client_send_seed_at(cmss_client_t *, const seed_info_t *, uint64_t created_ms);
+void cmss_client_record_exec(cmss_client_t *, uint64_t total_execs);
+void cmss_client_record_discovery(cmss_client_t *, uint64_t count);
+void cmss_client_record_import(cmss_client_t *, const mss_message_t *msg, uint8_t accepted, uint64_t done_ms);
+void cmss_client_record_reject(cmss_client_t *);
+void cmss_client_sync_metrics(cmss_client_t *);
 ipc_status_t cmss_client_finish(cmss_client_t *);
 /* Final coverage publication only; does not enqueue seed notifications. */
 void cmss_client_finalize_coverage(cmss_client_t *, const uint8_t *);

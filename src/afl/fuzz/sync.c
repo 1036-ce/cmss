@@ -51,24 +51,29 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
 
   if (stop_soon) return;
   if (msg->len != sizeof(seed)) {
+    cmss_client_record_reject(&client);
     log_warn("slave %d: invalid sync seed payload length %d", client.sid, msg->len);
     return;
   }
   memcpy(&seed, msg->data, sizeof(seed));
   if (!memchr(seed.seed_file_name, 0, sizeof(seed.seed_file_name)) ||
       !seed.seed_file_name[0]) {
+    cmss_client_record_reject(&client);
     log_warn("slave %d: invalid sync seed path", client.sid);
     return;
   }
-  log_info("slave %d: receive seed %s from master", client.sid, seed.seed_file_name);
+  log_info("slave %d: receive seed %s from master request=%llu origin_sid=%d",
+           client.sid, seed.seed_file_name, (unsigned long long)msg->request_id, msg->origin_sid);
   fd = open(seed.seed_file_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   struct stat st;
   if (fd < 0 || fstat(fd, &st)) {
+    cmss_client_record_reject(&client);
     log_warn("slave %d: cannot read sync seed %s: %s", client.sid,
              seed.seed_file_name, strerror(errno));
     goto cleanup;
   }
   if (!S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > MAX_FILE) {
+    cmss_client_record_reject(&client);
     log_warn("slave %d: reject sync seed type/size: %s", client.sid, seed.seed_file_name);
     goto cleanup;
   }
@@ -79,24 +84,28 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
     ssize_t got = read(fd, bytes + used, length - used);
     if (got < 0 && errno == EINTR) continue;
     if (got <= 0) {
+      cmss_client_record_reject(&client);
       log_warn("slave %d: incomplete sync seed read: %s", client.sid, seed.seed_file_name);
       goto cleanup;
     }
     used += got;
   }
   if (close(fd)) {
+    cmss_client_record_reject(&client);
     log_warn("slave %d: close sync seed failed: %s", client.sid, seed.seed_file_name);
     fd = -1; goto cleanup;
   }
   fd = -1;
   regions = (*extract_requests)(bytes, length, &count);
   if (!regions || !count || count > length) {
+    cmss_client_record_reject(&client);
     log_warn("slave %d: invalid sync seed parse result: %s", client.sid, seed.seed_file_name);
     goto cleanup;
   }
   for (u32 i = 0; i < count; ++i) {
     if (regions[i].start_byte < 0 || regions[i].end_byte < regions[i].start_byte ||
         (u32)regions[i].end_byte >= length) {
+      cmss_client_record_reject(&client);
       log_warn("slave %d: invalid sync seed region: %s", client.sid, seed.seed_file_name);
       goto cleanup;
     }
@@ -109,6 +118,7 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
                                   (const char *)net_ip, (uint16_t)net_port,
                                   bytes, length, regions, count, cmss_adapter_mode, proto,
                                   &adapted, reject_reason, sizeof(reject_reason))) {
+    cmss_client_record_reject(&client);
     log_warn("slave %d: reject sync seed %s: %s", client.sid,
              seed.seed_file_name, reject_reason[0] ? reject_reason : "unmigratable seed");
     goto cleanup;
@@ -141,13 +151,26 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
   active = true;
   if (!stop_soon) {
     u8 fault = run_target(argv, exec_tmout);
-    if (!stop_soon && fault == FAULT_ERROR)
+    if (!stop_soon && fault == FAULT_ERROR) {
+      cmss_client_record_reject(&client);
       log_error("slave %d: sync seed execution failed: %s", client.sid, seed.seed_file_name);
+    }
     if (!stop_soon && fault != FAULT_ERROR && messages_sent) {
       u8 accepted = save_if_interesting(argv, adapted.bytes, adapted.len, fault);
       queued_imported += accepted;
+      uint64_t done_ms = ipc_now_ms();
+      cmss_client_record_import(&client, msg, accepted, done_ms);
+      uint64_t recv_import_ms = (msg->master_done_ms && done_ms >= msg->master_done_ms)
+                                    ? (done_ms - msg->master_done_ms)
+                                    : 0;
+      uint64_t e2e_ms = (msg->created_ms && done_ms >= msg->created_ms)
+                            ? (done_ms - msg->created_ms)
+                            : 0;
       log_info("slave %d: import seed %s accepted=%u paths_imported=%u",
                client.sid, seed.seed_file_name, accepted, queued_imported);
+      log_debug("slave %d: sync import timing request=%llu origin_sid=%d accepted=%u recv_import_ms=%llu e2e_ms=%llu",
+                client.sid, (unsigned long long)msg->request_id, msg->origin_sid,
+                accepted, (unsigned long long)recv_import_ms, (unsigned long long)e2e_ms);
       if (accepted) {
         const char *local_name = queue_top && queue_top->fname ? (const char *)queue_top->fname : "";
         const char *adapter_label = cmss_adapter_name();
@@ -158,6 +181,8 @@ void slave_sync_seed_handler(const mss_message_t *msg, char **argv) {
                  client.sid, local_name, seed.seed_file_name, parsed_from_sid,
                  adapter_label, adapted.rewrites, net_ip ? (const char *)net_ip : "", net_port);
       }
+    } else if (!stop_soon && fault != FAULT_ERROR && !messages_sent) {
+      cmss_client_record_reject(&client);
     }
   }
 

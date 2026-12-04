@@ -12,10 +12,10 @@
 #include "cvg_map.h"
 
 #define CMSS_SHARED_MAGIC UINT64_C(0x434d53535441534b)
-#define CMSS_SHARED_VERSION 2u
+#define CMSS_SHARED_VERSION 3u
 typedef struct {
   uint64_t magic, total_size;
-  uint32_t version, header_size, ready;
+  uint32_t version, header_size, ready, instance_count;
   pid_t creator;
   uint64_t root_device, root_inode;
   char task_id[33];
@@ -30,12 +30,37 @@ typedef struct {
   char host[CMSS_ENDPOINT_HOST_SIZE];
 } cmss_instance_slot_t;
 
+typedef struct {
+  uint64_t msg_sent;
+  uint64_t msg_retries;
+  uint64_t msg_received;
+  uint64_t seeds_discovered;
+  uint64_t seeds_imported;
+  uint64_t seeds_import_no_cov;
+  uint64_t seeds_rejected;
+  uint64_t execs_done;
+  uint64_t last_activity_ms;
+  uint64_t pending_ack_count;
+  uint64_t pending_bytes_hwm;
+  uint64_t gen_enq_count;
+  uint64_t gen_enq_sum_ms;
+  uint64_t gen_enq_max_ms;
+  uint64_t recv_imp_count;
+  uint64_t recv_imp_sum_ms;
+  uint64_t recv_imp_max_ms;
+  uint64_t e2e_count;
+  uint64_t e2e_sum_ms;
+  uint64_t e2e_max_ms;
+} cmss_instance_metrics_t;
+
 typedef struct shared_data_t {
   shared_header_t header;
   int sid;
   int slave_count, ipc_failed, stopping;
+  uint32_t registered_instances;
   sem_t sid_mtx;
   cmss_instance_slot_t slots[MAX_PROCESS_CNT];
+  cmss_instance_metrics_t metrics[MAX_PROCESS_CNT];
   ring_buffer_t ring_bufs[MAX_PROCESS_CNT];
   msg_queue_t msg_que;
   cvg_map_t cvg_map;

@@ -2,7 +2,44 @@
 #include "log.h"
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
+
+static int client_configured_log_level(void) {
+  const char *verbose = getenv(CMSS_VERBOSE_LOG_ENV);
+  if (verbose && strcmp(verbose, "1") == 0) return LOG_TRACE;
+  const char *level = getenv(CMSS_LOG_LEVEL_ENV);
+  if (!level || !level[0]) return LOG_INFO;
+  if (!strcasecmp(level, "trace")) return LOG_TRACE;
+  if (!strcasecmp(level, "debug")) return LOG_DEBUG;
+  if (!strcasecmp(level, "info")) return LOG_INFO;
+  if (!strcasecmp(level, "warn") || !strcasecmp(level, "warning")) return LOG_WARN;
+  if (!strcasecmp(level, "error")) return LOG_ERROR;
+  return LOG_INFO;
+}
+
+static bool client_metrics_ready(const cmss_client_t *c) {
+  return c && c->shada && c->sid >= 0 && c->sid < c->shada->slave_count &&
+         c->sid < MAX_PROCESS_CNT;
+}
+
+static void record_latency_sample(uint64_t *count, uint64_t *sum_ms, uint64_t *max_ms, uint64_t delta) {
+  __atomic_fetch_add(count, 1u, __ATOMIC_RELAXED);
+  __atomic_fetch_add(sum_ms, delta, __ATOMIC_RELAXED);
+  uint64_t prev = __atomic_load_n(max_ms, __ATOMIC_RELAXED);
+  while (delta > prev &&
+         !__atomic_compare_exchange_n(max_ms, &prev, delta, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+void cmss_client_sync_metrics(cmss_client_t *c) {
+  if (!client_metrics_ready(c)) return;
+  cmss_instance_metrics_t *m = &c->shada->metrics[c->sid];
+  __atomic_store_n(&m->msg_sent, c->pending.msgs_sent, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->msg_retries, c->pending.retries, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->pending_ack_count, c->pending.pending_ack_count, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->pending_bytes_hwm, c->pending.bytes_high_water, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->last_activity_ms, ipc_now_ms(), __ATOMIC_RELEASE);
+}
 
 static ipc_status_t fail(cmss_client_t *c, ipc_status_t status) {
   c->failed = 1;
@@ -35,7 +72,7 @@ ipc_status_t cmss_client_connect(cmss_client_t *c) {
   FILE *fp = fd < 0 ? NULL : fdopen(fd, "w");
   if (!fp && fd >= 0) close(fd);
   if (!fp) return fail(c, IPC_ERROR);
-  log_set_level(LOG_ERROR); log_add_fp(fp, LOG_TRACE);
+  log_set_level(LOG_ERROR); log_add_fp(fp, client_configured_log_level());
   c->ring_buf = get_local_ring_buf(c->sid, c->shada);
   c->msg_que = &c->shada->msg_que; c->cvg_map = &c->shada->cvg_map;
   ipc_pending_init(&c->pending, CMSS_PENDING_BUDGET, CMSS_REQUEST_TIMEOUT_MS);
@@ -90,11 +127,16 @@ ipc_status_t cmss_client_try_fetch(cmss_client_t *c, mss_message_t *msg) {
     } else if (msg->cmd == ARGS && msg->request_id == c->config_request) {
       status = config_ack(c); if (status != IPC_OK) return fail(c, status);
     } else if (msg->cmd == SYNC_SEED) {
+      if (client_metrics_ready(c)) {
+        __atomic_fetch_add(&c->shada->metrics[c->sid].msg_received, 1u, __ATOMIC_RELEASE);
+      }
       status = ipc_pending_pump(&c->pending, c->shada, true, ipc_now_ms());
+      cmss_client_sync_metrics(c);
       return status == IPC_OK ? IPC_OK : fail(c, status);
     } else return fail(c, IPC_INVALID);
   }
   ipc_status_t status = ipc_pending_pump(&c->pending, c->shada, true, ipc_now_ms());
+  cmss_client_sync_metrics(c);
   return status == IPC_OK ? IPC_EMPTY : fail(c, status);
 }
 bool cmss_client_register_endpoint(cmss_client_t *c, uint8_t protocol, const char *host,
@@ -111,17 +153,70 @@ bool cmss_client_register_endpoint(cmss_client_t *c, uint8_t protocol, const cha
 bool cmss_client_update_coverage(cmss_client_t *c, const uint8_t *bits) {
   return slave_update_cvg_map(c->cvg_map, bits);
 }
-ipc_status_t cmss_client_send_seed(cmss_client_t *c, const seed_info_t *seed) {
+ipc_status_t cmss_client_send_seed_at(cmss_client_t *c, const seed_info_t *seed, uint64_t created_ms) {
   if (c->next_request == UINT64_MAX) return fail(c, IPC_INVALID);
+  uint64_t now = ipc_now_ms();
+  uint64_t origin_ms = created_ms ? created_ms : now;
   mss_message_t msg = {.cmd = SYNC_SEED, .from = c->sid, .to = -1,
-    .len = sizeof(*seed), .request_id = ++c->next_request};
+    .len = sizeof(*seed), .request_id = ++c->next_request,
+    .created_ms = origin_ms, .enqueued_ms = now, .origin_sid = c->sid};
   memcpy(msg.data, seed, sizeof(*seed));
   if (message_validate(&msg, message_real_length(&msg), c->shada->slave_count) != IPC_OK) return fail(c, IPC_INVALID);
-  ipc_status_t status = ipc_pending_add(&c->pending, 0, &msg, SEED_ENSURE, ipc_now_ms(), 0);
-  if (status == IPC_OK) status = ipc_pending_pump(&c->pending, c->shada, true, ipc_now_ms());
+  ipc_status_t status = ipc_pending_add(&c->pending, 0, &msg, SEED_ENSURE, now, 0);
+  if (status == IPC_OK) status = ipc_pending_pump(&c->pending, c->shada, true, now);
+  if (status == IPC_OK && client_metrics_ready(c)) {
+    uint64_t done = ipc_now_ms();
+    uint64_t gen_enq = done >= origin_ms ? (done - origin_ms) : 0;
+    cmss_instance_metrics_t *m = &c->shada->metrics[c->sid];
+    record_latency_sample(&m->gen_enq_count, &m->gen_enq_sum_ms, &m->gen_enq_max_ms, gen_enq);
+    cmss_client_sync_metrics(c);
+    log_debug("slave %d: queued SYNC_SEED request=%llu gen_enq_ms=%llu",
+              c->sid, (unsigned long long)msg.request_id, (unsigned long long)gen_enq);
+  }
   return status == IPC_OK ? status : fail(c, status);
 }
+ipc_status_t cmss_client_send_seed(cmss_client_t *c, const seed_info_t *seed) {
+  return cmss_client_send_seed_at(c, seed, ipc_now_ms());
+}
+void cmss_client_record_exec(cmss_client_t *c, uint64_t total_execs) {
+  if (!client_metrics_ready(c)) return;
+  cmss_instance_metrics_t *m = &c->shada->metrics[c->sid];
+  __atomic_store_n(&m->execs_done, total_execs, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->last_activity_ms, ipc_now_ms(), __ATOMIC_RELEASE);
+}
+void cmss_client_record_discovery(cmss_client_t *c, uint64_t count) {
+  if (!client_metrics_ready(c) || !count) return;
+  cmss_instance_metrics_t *m = &c->shada->metrics[c->sid];
+  __atomic_fetch_add(&m->seeds_discovered, count, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->last_activity_ms, ipc_now_ms(), __ATOMIC_RELEASE);
+}
+void cmss_client_record_import(cmss_client_t *c, const mss_message_t *msg, uint8_t accepted, uint64_t done_ms) {
+  if (!client_metrics_ready(c)) return;
+  cmss_instance_metrics_t *m = &c->shada->metrics[c->sid];
+  if (accepted) {
+    __atomic_fetch_add(&m->seeds_imported, 1u, __ATOMIC_RELEASE);
+  } else {
+    __atomic_fetch_add(&m->seeds_import_no_cov, 1u, __ATOMIC_RELEASE);
+  }
+  uint64_t finish = done_ms ? done_ms : ipc_now_ms();
+  if (msg && msg->master_done_ms && finish >= msg->master_done_ms) {
+    record_latency_sample(&m->recv_imp_count, &m->recv_imp_sum_ms, &m->recv_imp_max_ms,
+                          finish - msg->master_done_ms);
+  }
+  if (msg && msg->created_ms && finish >= msg->created_ms) {
+    record_latency_sample(&m->e2e_count, &m->e2e_sum_ms, &m->e2e_max_ms,
+                          finish - msg->created_ms);
+  }
+  __atomic_store_n(&m->last_activity_ms, finish, __ATOMIC_RELEASE);
+}
+void cmss_client_record_reject(cmss_client_t *c) {
+  if (!client_metrics_ready(c)) return;
+  cmss_instance_metrics_t *m = &c->shada->metrics[c->sid];
+  __atomic_fetch_add(&m->seeds_rejected, 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->last_activity_ms, ipc_now_ms(), __ATOMIC_RELEASE);
+}
 ipc_status_t cmss_client_finish(cmss_client_t *c) {
+  if (!c || !c->shada) return IPC_ERROR;
   while (c->pending.bytes && !c->failed && !shared_data_failed(c->shada)) {
     mss_message_t msg;
     ipc_status_t status = cmss_client_try_fetch(c, &msg);
@@ -130,6 +225,7 @@ ipc_status_t cmss_client_finish(cmss_client_t *c) {
     if (c->pending.bytes) usleep(1000);
   }
   ipc_pending_clear(&c->pending);
+  cmss_client_sync_metrics(c);
   return c->failed || shared_data_failed(c->shada) ? IPC_ERROR : IPC_OK;
 }
 void cmss_client_finalize_coverage(cmss_client_t *c, const uint8_t *bits) {

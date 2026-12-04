@@ -34,7 +34,7 @@ FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
 all: $(BINS) aliases test_build
 
 .PHONY: test-fuzz
-test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync
+test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds
 	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
 	$(OUT)/checks/test-cvg-race
 	$(OUT)/checks/test-cvg-finalize
@@ -78,6 +78,19 @@ $(OUT)/checks/test-cvg-finalize: tests/instrumentation/test-cvg-finalize.c $(OBJ
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
 .PHONY: test-master-shutdown
+.PHONY: test-master-seeds
+SEED_IO_WRAP := $(foreach call,open fstat mmap munmap write close,-Wl,--wrap=$(call))
+test-master-seeds: $(OUT)/checks/test-master-seeds
+	$< digest
+	$< archive-retry $(OUT)/checks
+	$< dedup $(OUT)/checks
+	$< faults $(OUT)/checks
+$(OUT)/checks/test-master-seeds: tests/instrumentation/test-master-seeds.cpp tests/instrumentation/master-seed-io.cpp $(OBJ)/src/cmss/master.o $(COMMON)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ -lcrypto $(SEED_IO_WRAP)
+$(OUT)/checks/test-master-seeds-asan: tests/instrumentation/test-master-seeds.cpp tests/instrumentation/master-seed-io.cpp src/cmss/master.cpp $(COMMON)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) -std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined $^ -o $@ -lcrypto $(SEED_IO_WRAP)
 test-master-shutdown: $(OUT)/cmss $(OUT)/checks/shutdown-client $(OUT)/checks/cmss-shutdown-faults
 	python3 tests/e2e/test_master_shutdown.py --binaries $(OUT) $(SHUTDOWN_ARGS)
 $(OUT)/checks/shutdown-client: tests/instrumentation/shutdown-client.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)

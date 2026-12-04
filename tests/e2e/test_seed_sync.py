@@ -82,15 +82,14 @@ def run_case(args, output, phase):
         stats = [read_stats(case.runtime / f"fuzzer{sid}/fuzzer_stats") for sid in (0, 1)]
         sender, receiver = [int(s["fuzzer_pid"]) for s in stats]
         result.update(sender_pid=sender, receiver_pid=receiver)
-        # Select a sample whose existing SHA512 implementation encounters a
-        # terminating zero inside the digest; issue-003 is deliberately separate.
+        # Fixed binary sample with a zero-free SHA512 digest. This exercises
+        # the formerly out-of-bounds key construction in the real master path.
         second = b"PLAY /second RTSP/1.0\r\nCSeq: 2\r\n\r\n"
-        for nonce in range(10000):
-            first = (b"OPTIONS /SYNC_MAGIC_4d819b76 RTSP/1.0\r\nX: a\x00b\r\nN: " +
-                     str(nonce).encode()+b"\r\n\r\n")
-            sample = first+second
-            if 8 <= hashlib.sha512(sample).digest().find(b"\0") <= 24: break
-        else: raise RuntimeError("Could not isolate the known digest issue")
+        first = b"OPTIONS /SYNC_MAGIC_4d819b76 RTSP/1.0\r\nX: a\x00b\r\nN: 0\r\n\r\n"
+        sample = first+second
+        sample_hash = hashlib.sha512(sample).digest()
+        if b"\0" in sample_hash: raise RuntimeError("Fixture digest must be zero-free")
+        result["sample_sha512"] = sample_hash.hex()
         seed_name = "source/queue/id:900000,sync"
         seed = case.runtime / seed_name; seed.parent.mkdir(parents=True); seed.write_bytes(sample)
         result["sample_sha256"] = digest(seed)

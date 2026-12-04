@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <cstddef>
 #include <unordered_map>
 
 extern "C" {
@@ -18,7 +19,7 @@ extern "C" {
 
 void log_init();
 
-std::string get_sha512_str(const char *str, const int len);
+std::string get_sha512_str(const char *str, std::size_t len);
 
 void master_sync_seed_handler(
     int slave_cnt, shared_data_t *shada,
@@ -41,4 +42,4 @@ char** gen_slave_argv(int argc, char **argv);
 
 void master_dir_init();
 
-void master_save_seed(int from, const char* orig_name, const char* content, const int len);
+bool master_save_seed(int from, const char* orig_name, const char* content, std::size_t len);

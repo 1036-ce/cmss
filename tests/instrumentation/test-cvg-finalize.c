@@ -23,7 +23,7 @@ int main(int argc, char **argv) {
       struct stat st; REQUIRE(!fstat(mapping.fd, &st) && st.st_size == mapping.size);
       mapping.data = mmap(NULL, mapping.size, PROT_READ, MAP_SHARED, mapping.fd, 0);
       REQUIRE(mapping.data != MAP_FAILED);
-    } else shm_lookup(CMSS_SHM_NAME, &mapping);
+    } else REQUIRE(shm_lookup(cmss_shm_name(), sizeof(shared_data_t), &mapping));
     shared_data_t *data = (shared_data_t *)mapping.data;
     pid_t first = shared_data_finalized_pid(data, 0);
     pid_t second = shared_data_finalized_pid(data, 1);

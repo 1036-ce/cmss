@@ -9,8 +9,10 @@ int main(int argc, char **argv) {
   if (argc < 3) return 2;
   int sid = atoi(argv[2]);
   if (sid < 0 || sid >= MAX_PROCESS_CNT) return 2;
-  shm_info_t mapping; shm_lookup(CMSS_SHM_NAME, &mapping);
+  shm_info_t mapping;
+  if (!shm_lookup(cmss_shm_name(), sizeof(shared_data_t), &mapping)) return 2;
   shared_data_t *shared = (shared_data_t *)mapping.data;
+  if (shared_data_error(shared, mapping.size, NULL, true)) { shm_dtor(&mapping); return 2; }
   bool ok = true;
   if (!strcmp(argv[1], "pending")) printf("%d\n", ring_buf_size(&shared->ring_bufs[sid]));
   else if (argc == 4) {

@@ -2065,9 +2065,7 @@ void setup_dirs_fds(void) {
 
   if (mkdir(out_dir, 0700)) {
 
-    if (errno != EEXIST) PFATAL("Unable to create '%s'", out_dir);
-
-    maybe_delete_out_dir();
+    PFATAL("Refusing existing or unavailable output '%s'; choose a fresh task directory", out_dir);
 
   } else {
 

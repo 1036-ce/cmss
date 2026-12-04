@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <stdio.h>
 
 pid_t __real_fork(void);
 pid_t __real_waitpid(pid_t, int *, int);
@@ -29,4 +30,15 @@ pid_t __wrap_waitpid(pid_t pid, int *status, int options) {
     return -1;
   }
   return __real_waitpid(pid, status, options);
+}
+
+size_t __real_fwrite(const void *, size_t, size_t, FILE *);
+size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
+  const char *mode = getenv("CMSS_TEST_MODE");
+  if (mode && !strcmp(mode, "write-error")) {
+    char link[64], path[4096]; snprintf(link, sizeof(link), "/proc/self/fd/%d", fileno(file));
+    ssize_t n = readlink(link, path, sizeof(path)-1);
+    if (n > 0) { path[n] = 0; if (strstr(path, "/cvg_map.tmp")) { errno = ENOSPC; return 0; } }
+  }
+  return __real_fwrite(data, size, count, file);
 }

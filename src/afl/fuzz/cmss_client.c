@@ -2,6 +2,7 @@
 #include "log.h"
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 
 static ipc_status_t fail(cmss_client_t *c, ipc_status_t status) {
   c->failed = 1;
@@ -15,12 +16,24 @@ static ipc_status_t config_ack(cmss_client_t *c) {
   return ipc_pending_add(&c->pending, 0, &msg, HELLO, ipc_now_ms(), 0);
 }
 ipc_status_t cmss_client_connect(cmss_client_t *c) {
-  shm_lookup(CMSS_SHM_NAME, &c->shm_info);
-  c->shada = (shared_data_t *)c->shm_info.data;
+  const char *shared_name = cmss_shm_name();
+  if (!shared_name || !shm_lookup(shared_name, sizeof(shared_data_t), &c->shm_info)) {
+    log_error("CMSS client shared lookup failed: %s", strerror(errno)); return fail(c, IPC_ERROR);
+  }
+  shared_data_t *candidate = (shared_data_t *)c->shm_info.data;
+  const char *task = getenv(CMSS_TASK_ENV);
+  const char *error = task ? shared_data_error(candidate, c->shm_info.size, task, true) : "missing CMSS_TASK_ID";
+  if (error) {
+    log_error("CMSS client refuses shared object %s: %s; object unchanged", shared_name, error);
+    shm_dtor(&c->shm_info); return fail(c, IPC_INVALID);
+  }
+  c->shada = candidate;
   c->sid = get_sid(c->shada);
   if (c->sid < 0) return fail(c, IPC_TIMEOUT);
   char name[64]; snprintf(name, sizeof(name), "slave%d.log", c->sid);
-  FILE *fp = fopen(name, "a");
+  int fd = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+  FILE *fp = fd < 0 ? NULL : fdopen(fd, "w");
+  if (!fp && fd >= 0) close(fd);
   if (!fp) return fail(c, IPC_ERROR);
   log_set_level(LOG_ERROR); log_add_fp(fp, LOG_TRACE);
   c->ring_buf = get_local_ring_buf(c->sid, c->shada);

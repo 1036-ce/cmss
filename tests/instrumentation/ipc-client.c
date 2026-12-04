@@ -17,7 +17,9 @@ int main(void) {
   const char *mode=getenv("CMSS_IPC_CASE");if(!mode)return 2;
   cmss_client_t c={0};
   if(!strcmp(mode,"config-timeout")) {
-    shm_lookup(CMSS_SHM_NAME,&c.shm_info);c.shada=(shared_data_t *)c.shm_info.data;
+    if(!shm_lookup(cmss_shm_name(),sizeof(shared_data_t),&c.shm_info))return 2;
+    c.shada=(shared_data_t *)c.shm_info.data;
+    if(shared_data_error(c.shada,c.shm_info.size,getenv(CMSS_TASK_ENV),true))return 2;
     c.sid=get_sid(c.shada);
     if(c.sid==1){marker("ready-1",getpid());while(!stopping)usleep(1000);return 2;}
     c.ring_buf=&c.shada->ring_bufs[c.sid];c.msg_que=&c.shada->msg_que;c.cvg_map=&c.shada->cvg_map;

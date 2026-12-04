@@ -18,7 +18,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SHM = Path("/dev/shm/mss_shm")
+SHM = Path("/dev/shm") / os.environ.get("CMSS_SHM_NAME", "mss_shm").removeprefix("/")
 LOCK = Path("/tmp/cmss-e2e.lock")
 
 

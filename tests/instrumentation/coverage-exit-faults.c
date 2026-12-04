@@ -74,7 +74,7 @@ void __wrap_exit(int status) {
     if (!strcmp(mode, "nonzero")) __real_exit(7);
     if (!strcmp(mode, "missing")) {
       shm_info_t mapping;
-      shm_lookup(CMSS_SHM_NAME, &mapping);
+      if (!shm_lookup(cmss_shm_name(), sizeof(shared_data_t), &mapping)) __real_exit(125);
       shared_data_t *shared = (shared_data_t *)mapping.data;
       for (int sid = 0; sid < MAX_PROCESS_CNT; ++sid) {
         if (shared_data_finalized_pid(shared, sid) == getpid())

@@ -120,18 +120,21 @@ static int finish_shutdown(int slave_cnt, shared_data_t *shada,
   }
   const char *output = complete ? "cvg_map" : "cvg_map.partial";
   std::string temporary = std::string(output) + ".tmp";
-  bool exported = cvg_map_dump(&shada->cvg_map, temporary.c_str());
-  if (exported && rename(temporary.c_str(), output) != 0) exported = false;
+  bool temporary_owned = cvg_map_dump_exclusive(&shada->cvg_map, temporary.c_str());
+  bool exported = temporary_owned && link(temporary.c_str(), output) == 0;
   if (!exported) {
     log_error("master: coverage export failed file=%s: %s", output, strerror(errno));
-    unlink(temporary.c_str());
     complete = false;
   } else {
     log_info("master: coverage saved file=%s complete=%d", output, complete);
   }
+  if (temporary_owned && unlink(temporary.c_str())) { log_error("master: remove own coverage temporary failed"); complete = false; }
   if (waiting.empty()) shared_data_dtor(slave_cnt, shada);
-  else log_error("master: shared semaphore destruction skipped: children still unreaped");
-  shm_dtor(shm_info);
+  else {
+    log_error("master: shared semaphore destruction skipped: children still unreaped; retaining task resources");
+    shm_info->retain = true;
+  }
+  if (!shm_dtor(shm_info)) { log_error("master: shared object cleanup failed"); complete = false; }
   log_info("master: fuzzing done complete=%d", complete);
   return complete ? 0 : 1;
 }
@@ -209,15 +212,32 @@ pid_t exec_fuzzer(char *slave_path, char **slave_argv) {
 }
 
 int main(int argc, char **argv) {
-
-	sig_setup();
-	log_init();
-
-	int slave_cnt = atoi(argv[1]);
-	shm_info_t shm_info;
-	shm_init(CMSS_SHM_NAME, sizeof(shared_data_t), &shm_info);
+  if (argc < 3) { fprintf(stderr, "Usage: cmss <instances> <launcher> [arguments...]\n"); return 1; }
+  char *end; errno = 0; long parsed = strtol(argv[1], &end, 10);
+  if (errno || *end || parsed < 1 || parsed > MAX_PROCESS_CNT) {
+    fprintf(stderr, "CMSS instances must be 1..%d\n", MAX_PROCESS_CNT); return 1;
+  }
+  int slave_cnt = parsed;
+  const char *name = cmss_shm_name();
+  if (!name) { perror("CMSS invalid CMSS_SHM_NAME"); return 1; }
+  task_root_guard root;
+  if (!root.acquire(slave_cnt)) return 1;
+  sig_setup();
+  shm_info_t shm_info;
+  if (!shm_init(name, sizeof(shared_data_t), &shm_info)) {
+    int error = errno; fprintf(stderr, "CMSS create shared object %s failed: %s\n", name, strerror(error));
+    if (error == EEXIST) shm_describe(name);
+    return 1;
+  }
 	shared_data_t *shada = (shared_data_t *)(shm_info.data);
 	shared_data_init(slave_cnt, shada);
+  if (shared_data_failed(shada) || setenv(CMSS_TASK_ENV, shada->header.task_id, 1) ||
+      dprintf(root.fd, "creator=%ld task=%s shm=%s\n", (long)getpid(), shada->header.task_id, name) < 0) {
+    fprintf(stderr, "CMSS shared task identity initialization failed\n"); shm_dtor(&shm_info); return 1;
+  }
+  if (!log_init() || !master_dir_init()) { perror("CMSS create task outputs"); shared_data_dtor(slave_cnt, shada); shm_dtor(&shm_info); return 1; }
+  log_info("master: task=%s creator=%ld shm=%s cwd_device=%llu cwd_inode=%llu", shada->header.task_id,
+            (long)getpid(), name, (unsigned long long)shada->header.root_device, (unsigned long long)shada->header.root_inode);
 	char *slave_path  = get_slave_path(argc, argv);
 	char **slave_argv = gen_slave_argv(argc, argv);
 
@@ -229,10 +249,11 @@ int main(int argc, char **argv) {
   }
   if (!slave_path) log_error("master: cannot resolve child executable: %s", strerror(errno));
 
-  master_dir_init();
 	int result = server(slave_cnt, shada, &shm_info, children);
+  root.retain = shm_info.retain;
 	free(slave_argv);
 	free(slave_path);
+  if (!root.release()) result = 1;
 
 	return result;
 }

@@ -34,11 +34,26 @@ FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
 all: $(BINS) aliases test_build
 
 .PHONY: test-fuzz
-test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc
+test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc test-task-resources
 	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
 	$(OUT)/checks/test-cvg-race
 	$(OUT)/checks/test-cvg-finalize
 .PHONY: test-seed-sync
+.PHONY: test-task-resources
+.PHONY: test-task-isolation
+test-task-isolation: $(OUT)/cmss $(OUT)/checks/task-client $(OUT)/checks/test-task-resources
+	python3 tests/e2e/test_task_isolation.py --binaries $(OUT) $(TASK_ARGS)
+$(OUT)/checks/task-client: tests/instrumentation/task-client.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
+test-task-resources: $(OUT)/checks/test-task-resources
+	$< ownership $(OUT)/checks
+	$< headers $(OUT)/checks
+	$< archive $(OUT)/checks
+	$< outputs $(OUT)/checks
+$(OUT)/checks/test-task-resources: tests/instrumentation/test-task-resources.cpp $(OBJ)/src/cmss/master.o $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ -lcrypto -pthread
 .PHONY: test-ipc-processes
 test-ipc-processes: $(OUT)/checks/cmss-ipc $(OUT)/checks/ipc-client
 	python3 tests/e2e/test_ipc.py --binaries $(OUT) $(IPC_ARGS)
@@ -119,7 +134,7 @@ $(OUT)/checks/shutdown-client: tests/instrumentation/shutdown-client.c $(OBJ)/sr
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
 $(OUT)/checks/cmss-shutdown-faults: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(COMMON) $(OBJ)/tests/instrumentation/shutdown-syscalls.o
 	@mkdir -p $(@D)
-	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto -Wl,--wrap=fork -Wl,--wrap=waitpid
+	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto -Wl,--wrap=fork -Wl,--wrap=waitpid -Wl,--wrap=fwrite
 .PHONY: test-coverage-scenarios
 test-coverage-scenarios: $(OUT)/cmss $(OUT)/afl-fuzz $(OUT)/checks/test-cvg-finalize $(OUT)/checks/cmss-shutdown-faults $(OUT)/checks/afl-fuzz-exit-faults
 	python3 tests/e2e/test_coverage_exit.py --binaries $(OUT) --phase all $(COVERAGE_ARGS)
@@ -205,4 +220,4 @@ install: all
 	@if [ -f $(OUT)/afl-clang-fast ]; then install -m 755 $(OUT)/afl-clang-fast $(DESTDIR)$(PREFIX)/bin/; ln -sfn afl-clang-fast $(DESTDIR)$(PREFIX)/bin/afl-clang-fast++; fi
 	cp -r docs/. $(DESTDIR)$(PREFIX)/share/doc/afl/
 	cp -r testcases dictionaries $(DESTDIR)$(PREFIX)/share/afl/
--include $(shell find $(OBJ)/src -name '*.d' 2>/dev/null)
+-include $(shell find $(OBJ) -name '*.d' 2>/dev/null)

@@ -19,12 +19,8 @@ CASES = ("normal", "missing", "nonzero", "signaled", "wrong-pid",
 def run_case(binaries, mode, output):
     result = {"case": mode, "status": "FAIL", "fixture_is_real_fuzzer": False}
     env = dict(os.environ, CMSS_TEST_MODE=mode)
-    if mode == "write-error":
-        (output / "cvg_map.tmp").symlink_to("/dev/full")
-    if mode == "open-error":
-        (output / "cvg_map.tmp").mkdir()
     executable = binaries / ("checks/cmss-shutdown-faults"
-                            if mode in ("fork-failure", "wait-eintr") else "cmss")
+                            if mode in ("fork-failure", "wait-eintr", "write-error") else "cmss")
     with (output / "process.log").open("w") as log:
         process = subprocess.Popen([str(executable), "2",
                                     str(binaries / "checks/shutdown-client")],
@@ -37,6 +33,7 @@ def run_case(binaries, mode, output):
                 if process.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("Controller fixture failed to become ready")
                 time.sleep(.01)
+            if mode == "open-error": (output / "cvg_map.tmp").mkdir()
             process.send_signal(signal.SIGINT)
         result["exit_code"] = process.wait(timeout=3 if mode == "fork-failure" else 10)
         result["shared_memory_released"] = not SHM.exists()

@@ -101,13 +101,19 @@ def run_case(args, output, phase):
         ipc("notify", 0, seed_name)
         wait_for(lambda: int(ipc("pending", 1)) > 0, 5, "master broadcast queued for receiver")
         result["notification_pending_before_entry"] = True
+        archives = [p for p in (case.runtime / "master").iterdir() if p.read_bytes() == sample]
+        if len(archives) != 1: raise RuntimeError("Expected one completed master archive before publication")
+        published_name = archives[0].relative_to(case.runtime).as_posix()
+        if len(published_name.encode()) >= 128: raise RuntimeError("Archive path exceeds wire capacity")
+        seed.unlink()
+        result.update(source_deleted_before_import=True, published_archive=published_name)
         (case.runtime / f"test-sync-release-{receiver}").touch()
         receiver_log = case.runtime / "slave1.log"
         if phase == "stop":
             wait_for(lambda: not Path(f"/proc/{receiver}").exists() or process_info(receiver)["state"] == "Z",
                      8, "stop during imported execution")
         else:
-            expression = re.compile(re.escape(f"import seed {seed_name} accepted=1 paths_imported=")+r"(\d+)")
+            expression = re.compile(re.escape(f"import seed {published_name} accepted=1 paths_imported=")+r"(\d+)")
             def admitted():
                 text = receiver_log.read_text()
                 if process_info(receiver)["state"] == "Z": raise RuntimeError("Receiver exited before import")
@@ -117,7 +123,7 @@ def run_case(args, output, phase):
             if phase == "mutation":
                 text = receiver_log.read_text()
                 start = text.index("fuzz_one start")
-                received = text.index(f"receive seed {seed_name}")
+                received = text.index(f"receive seed {published_name}")
                 finished = text.find("fuzz_one done", start)
                 if not start < received or (finished >= 0 and finished < received):
                     raise RuntimeError("Notification was not consumed inside the mutation entry")
@@ -128,8 +134,8 @@ def run_case(args, output, phase):
             frames = messages(case.runtime / f"wire{slot}")
             if not any(frames[i:i+2] == [first, second] for i in range(len(frames)-1)):
                 raise RuntimeError("Actual transmitted requests differ from raw sample boundaries/bytes")
-            ipc("deliver", 1, seed_name)  # bypass master dedup to exercise receiver dedup
-            duplicate = f"import seed {seed_name} accepted=0 paths_imported=1"
+            ipc("deliver", 1, published_name)  # bypass master dedup to exercise receiver dedup
+            duplicate = f"import seed {published_name} accepted=0 paths_imported=1"
             wait_for(lambda: duplicate in receiver_log.read_text(), 8, "duplicate import rejection")
             if sum(p.is_file() and p.read_bytes()==sample for p in queue.iterdir()) != 1:
                 raise RuntimeError("Duplicate sample was enqueued twice")

@@ -13,5 +13,7 @@
 // CVG_MAP_SIZE = MAP_SIZE(config.h)
 #define CVG_MAP_SIZE 65536
 
-static const char *CMSS_SHM_NAME = "mss_shm";
+#define CMSS_DEFAULT_SHM_NAME "mss_shm"
+#define CMSS_SHM_ENV "CMSS_SHM_NAME"
+#define CMSS_TASK_ENV "CMSS_TASK_ID"
 static const char *MASTER_DIR_NAME = "master";

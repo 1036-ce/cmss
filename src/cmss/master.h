@@ -18,7 +18,15 @@ extern "C" {
 
 //=================== master utils ====================
 
-void log_init();
+bool log_init();
+struct task_root_guard {
+  int fd = -1;
+  pid_t owner = 0;
+  bool retain = false;
+  bool acquire(int count);
+  bool release();
+  ~task_root_guard();
+};
 
 std::string get_sha512_str(const char *str, std::size_t len);
 
@@ -51,6 +59,7 @@ char* get_slave_path(int argc, char **argv);
 
 char** gen_slave_argv(int argc, char **argv);
 
-void master_dir_init();
+bool master_dir_init();
 
-bool master_save_seed(int from, const char* orig_name, const char* content, std::size_t len);
+bool master_save_seed(int from, const char* orig_name, const char* content, std::size_t len,
+                      seed_info_t *archived = nullptr);

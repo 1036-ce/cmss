@@ -1,6 +1,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "cvg_map.h"
 
@@ -73,4 +75,15 @@ bool cvg_map_dump(cvg_map_t* cvg_map, const char* fname) {
 
 void cvg_map_dtor(cvg_map_t* cvg_map) {
   // sem_destroy(&cvg_map->mutex);
+}
+
+bool cvg_map_dump_exclusive(cvg_map_t *map, const char *name) {
+  int fd = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+  if (fd < 0) return false;
+  FILE *fp = fdopen(fd, "wb");
+  if (!fp) { int error = errno; close(fd); unlink(name); errno = error; return false; }
+  int error = fwrite(map->data, 1, CVG_MAP_SIZE, fp) == CVG_MAP_SIZE ? 0 : (errno ? errno : EIO);
+  if (fclose(fp) && !error) error = errno ? errno : EIO;
+  if (error) { unlink(name); errno = error; return false; }
+  return true;
 }

@@ -3,15 +3,62 @@
 #include <filesystem>
 #include <cerrno>
 #include <cstring>
+#include <vector>
 #include "config.h"
 
 #include "master.h"
 
-void log_init() {
-	FILE *fp = fopen("master.log", "a");
+bool log_init() {
+  int fd = open("master.log", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+  if (fd < 0) return false;
+  FILE *fp = fdopen(fd, "w");
+  if (!fp) { close(fd); return false; }
 	log_set_level(LOG_ERROR);
 	log_add_fp(fp, LOG_TRACE);
+  return true;
 }
+
+static bool outputs_available(int count, bool include_lock) {
+  std::vector<std::string> paths = {"master", "master.log", "cvg_map", "cvg_map.partial",
+    "cvg_map.tmp", "cvg_map.partial.tmp"};
+  if (include_lock) paths.push_back(".cmss-task.lock");
+  for (int sid = 0; sid < count; ++sid) {
+    paths.push_back("fuzzer" + std::to_string(sid));
+    paths.push_back("slave" + std::to_string(sid) + ".log");
+  }
+  for (const auto &path : paths) {
+    struct stat st;
+    if (!lstat(path.c_str(), &st) || errno != ENOENT) {
+      fprintf(stderr, "CMSS refuses existing/uninspectable output %s; choose a fresh run directory\n", path.c_str());
+      return false;
+    }
+  }
+  return true;
+}
+bool task_root_guard::acquire(int count) {
+  if (!outputs_available(count, true)) return false;
+  fd = open(".cmss-task.lock", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  if (fd < 0) { perror("CMSS run directory already reserved"); return false; }
+  owner = getpid();
+  return outputs_available(count, false);
+}
+bool task_root_guard::release() {
+  if (fd < 0) return true;
+  bool ok = true;
+  if (owner == getpid() && !retain) {
+    struct stat own, named;
+    if (!fstat(fd, &own) && !lstat(".cmss-task.lock", &named) &&
+        own.st_dev == named.st_dev && own.st_ino == named.st_ino) {
+      if (unlink(".cmss-task.lock")) { perror("CMSS remove own task reservation"); ok = false; }
+    } else { fprintf(stderr,"CMSS task reservation missing/replaced/unverifiable; not removed\n"); ok = false; }
+  } else if (retain && owner == getpid()) {
+    fprintf(stderr,"CMSS retaining task reservation; inspect all task processes before manual cleanup\n"); ok = false;
+  }
+  if (close(fd)) { perror("CMSS close task reservation"); ok = false; }
+  fd = -1;
+  return ok;
+}
+task_root_guard::~task_root_guard() { release(); }
 
 std::string get_sha512_str(const char *str, std::size_t len) {
 	unsigned char hash[SHA512_DIGEST_LENGTH];
@@ -102,9 +149,10 @@ ipc_status_t master_sync_seed_handler(
     log_info("seed: %s has existed in global seed pool", seed_info.seed_file_name);
     return acknowledge(shada, receive_msg, pending);
   }
+  seed_info_t archived{};
   if (!master_save_seed(receive_msg.from, seed_info.seed_file_name,
-                        content.data(), content.size())) return IPC_ERROR;
-  seed_pool.emplace(std::move(sha512), seed_info);
+                        content.data(), content.size(), &archived)) return IPC_ERROR;
+  seed_pool.emplace(std::move(sha512), archived);
 
 	mss_message_t send_msg{};
   send_msg.request_id = receive_msg.request_id;
@@ -112,7 +160,7 @@ ipc_status_t master_sync_seed_handler(
 	send_msg.to   = -2;
 	send_msg.cmd  = SYNC_SEED;
 	send_msg.len  = receive_msg.len;
-	memcpy(send_msg.data, &seed_info, receive_msg.len);
+	memcpy(send_msg.data, &archived, sizeof(archived));
   for (int sid = 0; sid < slave_cnt; ++sid) {
     if (sid == receive_msg.from) continue;
     ipc_status_t status = send_or_queue(sid, shada, send_msg, pending);
@@ -213,22 +261,24 @@ char** gen_slave_argv(int argc, char **argv) {
   return slave_argv;
 }
 
-void master_dir_init() {
-  if (std::filesystem::exists(MASTER_DIR_NAME)) {
-    std::filesystem::remove_all(MASTER_DIR_NAME);
-  }
-  std::filesystem::create_directory(MASTER_DIR_NAME);
+bool master_dir_init() {
+  if (mkdir(MASTER_DIR_NAME, 0700)) { perror("CMSS create master archive"); return false; }
   log_info("master_dir_init success");
+  return true;
 }
 
-bool master_save_seed(int from, const char* orig_name, const char* content, std::size_t len) {
+bool master_save_seed(int from, const char* orig_name, const char* content, std::size_t len, seed_info_t *archived) {
   static size_t seed_id = 0;
 
-  std::string name(orig_name);
+  std::string name = std::filesystem::path(orig_name).filename().string();
   size_t pos = name.find("id:");
   std::string orig_id = pos == std::string::npos ? "unknown" : name.substr(pos + 3, 6);
+  if (orig_id.find('/') != std::string::npos) orig_id = "unknown";
   std::string prefix{MASTER_DIR_NAME};
   std::string seed_file_path = prefix + "/seed:" + std::to_string(seed_id) + ",from:" + std::to_string(from) + ",orig_id:" + orig_id;
+  if (seed_file_path.size() >= FILE_NAME_SIZE) {
+    log_error("master: archive path exceeds wire limit"); return false;
+  }
 
   int fd = open(seed_file_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
   if (fd < 0) {
@@ -258,6 +308,10 @@ bool master_save_seed(int from, const char* orig_name, const char* content, std:
     return false;
   }
   ++seed_id;
+  if (archived) {
+    memset(archived, 0, sizeof(*archived));
+    memcpy(archived->seed_file_name, seed_file_path.c_str(), seed_file_path.size() + 1);
+  }
   log_info("master: save seed %s as %s", orig_name, seed_file_path.c_str());
   return true;
 }

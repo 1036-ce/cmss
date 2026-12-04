@@ -26,6 +26,7 @@ COMMON_NAMES := args message ipc pending ring_buffer shm_info msg_queue shared_d
 COMMON := $(addprefix $(OBJ)/src/cmss/,$(addsuffix .o,$(COMMON_NAMES)))
 NET := $(OBJ)/src/aflnet/aflnet.o
 SLAVE := $(OBJ)/src/cmss/slave.o
+SUPERVISOR := $(OBJ)/src/cmss/supervisor.o
 TOOLS := afl-gcc afl-fuzz afl-replay aflnet-replay afl-showmap afl-tmin afl-gotcpu afl-analyze afl-as cmss worker validate_cvgmap
 SCRIPTS := afl-plot afl-cmin afl-whatsup
 BINS := $(addprefix $(OUT)/,$(TOOLS) $(SCRIPTS))
@@ -40,6 +41,15 @@ test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/ch
 	$(OUT)/checks/test-cvg-finalize
 .PHONY: test-seed-sync
 .PHONY: test-task-resources
+.PHONY: test-supervision
+.PHONY: test-process-tree
+test-process-tree: $(OUT)/cmss $(OUT)/afl-fuzz $(OUT)/checks/sync-server
+	python3 tests/e2e/test_process_tree.py --binaries $(OUT) $(TREE_ARGS)
+test-supervision: $(OUT)/cmss $(OUT)/checks/supervision-client $(OUT)/checks/cmss-shutdown-faults
+	python3 tests/e2e/test_supervision.py --binaries $(OUT) $(SUPERVISION_ARGS)
+$(OUT)/checks/supervision-client: tests/instrumentation/supervision-client.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
 .PHONY: test-task-isolation
 test-task-isolation: $(OUT)/cmss $(OUT)/checks/task-client $(OUT)/checks/test-task-resources
 	python3 tests/e2e/test_task_isolation.py --binaries $(OUT) $(TASK_ARGS)
@@ -57,7 +67,7 @@ $(OUT)/checks/test-task-resources: tests/instrumentation/test-task-resources.cpp
 .PHONY: test-ipc-processes
 test-ipc-processes: $(OUT)/checks/cmss-ipc $(OUT)/checks/ipc-client
 	python3 tests/e2e/test_ipc.py --binaries $(OUT) $(IPC_ARGS)
-$(OUT)/checks/cmss-ipc: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(COMMON) $(OBJ)/tests/instrumentation/ipc-controller.o
+$(OUT)/checks/cmss-ipc: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(SUPERVISOR) $(COMMON) $(OBJ)/tests/instrumentation/ipc-controller.o
 	@mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto -Wl,--wrap=shared_data_init -Wl,--wrap=ring_buf_push_msg
 $(OUT)/checks/ipc-client: tests/instrumentation/ipc-client.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
@@ -132,7 +142,7 @@ test-master-shutdown: $(OUT)/cmss $(OUT)/checks/shutdown-client $(OUT)/checks/cm
 $(OUT)/checks/shutdown-client: tests/instrumentation/shutdown-client.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
-$(OUT)/checks/cmss-shutdown-faults: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(COMMON) $(OBJ)/tests/instrumentation/shutdown-syscalls.o
+$(OUT)/checks/cmss-shutdown-faults: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(SUPERVISOR) $(COMMON) $(OBJ)/tests/instrumentation/shutdown-syscalls.o
 	@mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto -Wl,--wrap=fork -Wl,--wrap=waitpid -Wl,--wrap=fwrite
 .PHONY: test-coverage-scenarios
@@ -156,7 +166,7 @@ $(OBJ)/%.o: %.c $(OBJ)/config
 $(OBJ)/%.o: %.cpp $(OBJ)/config
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
-$(OUT)/cmss: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(COMMON)
+$(OUT)/cmss: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(SUPERVISOR) $(COMMON)
 	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto
 $(OUT)/afl-fuzz: $(OBJ)/src/afl/afl-fuzz.o $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
 	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)

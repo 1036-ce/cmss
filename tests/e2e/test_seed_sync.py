@@ -148,6 +148,8 @@ def run_case(args, output, phase):
         result["reason"] = str(error)
     finally:
         case.remember_children()
+        if phase != "stop" and case.process and case.process.poll() is None:
+            case.process.send_signal(signal.SIGINT)
         for record in records:
             try: os.kill(record["pid"], signal.SIGINT)
             except ProcessLookupError: pass
@@ -158,7 +160,7 @@ def run_case(args, output, phase):
         result["remaining_sysv_segments"] = [
             row for row in (dict(zip(fields, line.split())) for line in rows[1:])
             if int(row["cpid"]) in case.owned]
-        expected_exit = 0
+        expected_exit = 1 if phase == "stop" else 0
         result["expected_controller_exit"] = expected_exit
         if (result.get("exit_code") != expected_exit or result.get("forced_cleanup_pids") or
                 result["remaining_sysv_segments"] or

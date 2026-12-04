@@ -19,12 +19,15 @@ pid_t __wrap_fork(void) {
     if (!pid) usleep(200000);
     return pid;
   }
-  return __real_fork();
+  pid_t pid = __real_fork();
+  if (pid > 0 && mode && !strcmp(mode, "startup-stop")) kill(getpid(), SIGHUP);
+  return pid;
 }
 
 pid_t __wrap_waitpid(pid_t pid, int *status, int options) {
   static int interrupted;
   const char *mode = getenv("CMSS_TEST_MODE");
+  if (mode && !strcmp(mode, "wait-stuck")) return 0;
   if (mode && !strcmp(mode, "wait-eintr") && !interrupted++) {
     errno = EINTR;
     return -1;

@@ -1,6 +1,8 @@
 /* Instrumented local protocol fixture for seed transport, not a benchmark. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +11,28 @@
 
 int main(int argc, char **argv) {
   if (argc != 3) return 2;
+  if (getenv("CMSS_SPAWN_DESCENDANT")) {
+    char guard[128];
+    snprintf(guard, sizeof(guard), "spawned-%s", argv[2]);
+    int fd = open(guard, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd >= 0) {
+      close(fd);
+      pid_t child = fork();
+      if (child == 0) {
+        setsid();
+        signal(SIGINT, SIG_IGN);
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGHUP, SIG_IGN);
+        char marker[64], tmp[80];
+        snprintf(marker, sizeof(marker), "descendant-%ld", (long)getpid());
+        snprintf(tmp, sizeof(tmp), ".%s.tmp", marker);
+        FILE *f = fopen(tmp, "w");
+        if (f) { fprintf(f, "%ld\n", (long)getpid()); fclose(f); rename(tmp, marker); }
+        for (;;) pause();
+      }
+    }
+  }
+  if (getenv("CMSS_TREE_HOLD")) usleep(500000);
   int server = socket(AF_INET, SOCK_STREAM, 0), one = 1;
   setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   struct sockaddr_in address = {.sin_family = AF_INET,

@@ -149,6 +149,9 @@ def run_case(args, output):
             result["no_early_merge"] = True
         case.remember_children()
         result["pids"] = [record["pid"] for record in records]
+        # Request whole-task shutdown before individual barrier releases. A
+        # required fuzzer exiting without this request is now a task failure.
+        case.process.send_signal(signal.SIGINT)
         for pid in result["pids"]:
             os.kill(pid, signal.SIGINT)
             if args.phase in EARLY_STOPS:

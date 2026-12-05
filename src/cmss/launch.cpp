@@ -135,6 +135,54 @@ bool paths_overlap(const fs::path &a, const fs::path &b) {
   return true;
 }
 
+bool path_is_within(const fs::path &child, const fs::path &parent) {
+  auto c = child.begin();
+  for (const auto &part : parent) {
+    if (c == child.end() || *c != part) return false;
+    ++c;
+  }
+  return true;
+}
+
+bool check_state_paths(const run_config &cfg, std::string &err) {
+  std::vector<fs::path> reserved;
+  for (const char *name : {"master", "master.log", "cvg_map", "cvg_map.partial",
+                           "cvg_map.tmp", "cvg_map.partial.tmp", ".cmss-task.lock"}) {
+    reserved.push_back(normalize_path(name));
+  }
+  for (int sid = 0; sid < cfg.instances; ++sid) {
+    reserved.push_back(normalize_path("fuzzer" + std::to_string(sid)));
+    reserved.push_back(normalize_path("slave" + std::to_string(sid) + ".log"));
+  }
+  for (int sid = 0; sid < cfg.instances; ++sid) {
+    if (cfg.items[sid].state_file.empty()) continue;
+    fs::path state = normalize_path(cfg.items[sid].state_file);
+    auto conflict = [&](const fs::path &other) {
+      err = "state_file conflict in instance " + std::to_string(sid) + ": '" +
+            state.string() + "' overlaps '" + other.string() + "'";
+      return false;
+    };
+    for (const auto &path : reserved) if (paths_overlap(state, path)) return conflict(path);
+    for (int peer = 0; peer < cfg.instances; ++peer) {
+      const auto &inst = cfg.items[peer];
+      fs::path input = normalize_path(inst.input_dir);
+      if (paths_overlap(state, input)) return conflict(input);
+      for (const auto &resource : inst.resources) {
+        fs::path path = normalize_path(resource);
+        // A new state file may live inside its own work directory, but cannot
+        // replace that directory or create an ancestor of a declared resource.
+        if (paths_overlap(state, path) &&
+            (peer != sid || path_is_within(path, state))) return conflict(path);
+      }
+      if (peer != sid && !inst.state_file.empty()) {
+        fs::path other_state = normalize_path(inst.state_file);
+        if (paths_overlap(state, other_state)) return conflict(other_state);
+      }
+    }
+  }
+  return true;
+}
+
 bool is_reserved_fuzzer_flag(const std::string &arg) {
   if (arg.size() < 2 || arg[0] != '-') return false;
   char opt = arg[1];
@@ -502,10 +550,17 @@ bool parse_and_validate_config(const std::string &path, run_config &cfg, std::st
       return false;
     }
   }
-  return true;
+  return check_state_paths(cfg, err);
 }
 
 bool preflight_instance(const instance_config &inst, std::string &err) {
+  if (!inst.state_file.empty()) {
+    struct stat st{};
+    if (lstat(inst.state_file.c_str(), &st) == 0 || errno != ENOENT) {
+      err = "state_file already exists or cannot be inspected: '" + inst.state_file + "'";
+      return false;
+    }
+  }
   if (!probe_endpoint(inst.protocol, inst.host, inst.port, inst.protocol == "tcp", err)) {
     return false;
   }
@@ -593,10 +648,16 @@ bool write_state_file(const std::string &state_file, int slot, const run_config 
     err = std::string("close state file failed: ") + std::strerror(saved);
     return false;
   }
-  if (rename(tmp_path.c_str(), state_file.c_str()) != 0) {
+  // Same-directory hard-link publication is atomic and fails if any target
+  // already exists, including one created after preflight.
+  if (link(tmp_path.c_str(), state_file.c_str()) != 0) {
     int saved = errno;
     unlink(tmp_path.c_str());
-    err = std::string("rename state file failed: ") + std::strerror(saved);
+    err = std::string("publish state file without replacement failed: ") + std::strerror(saved);
+    return false;
+  }
+  if (unlink(tmp_path.c_str()) != 0) {
+    err = std::string("remove own state temporary failed: ") + std::strerror(errno);
     return false;
   }
   return true;

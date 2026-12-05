@@ -99,6 +99,67 @@ static void limits(shared_data_t *s) {
   CHECK(ipc_pending_pump(&p,s,false,100+CMSS_REQUEST_TIMEOUT_MS)==IPC_TIMEOUT);ipc_pending_clear(&p);
   puts("PASS: 4MiB accounting, 20s request/lock deadline and 45s config deadline; dead owner never blocks a queue operation");
 }
+static void mixed_confirmations(shared_data_t *s) {
+  s->ring_bufs[0].state.capacity=RING_BUF_SIZE;
+  auto c=local(s,0); c.next_request=1;
+  mss_message_t seed{};seed.cmd=SYNC_SEED;seed.from=0;seed.to=-1;
+  seed.request_id=1;seed.len=sizeof(seed_info_t);strcpy(seed.data,"queue/id:000001");
+  uint64_t old=ipc_now_ms()-CMSS_REQUEST_TIMEOUT_MS-1;
+  CHECK(ipc_pending_add(&c.pending,0,&seed,SEED_ENSURE,old,0)==IPC_OK);
+  CHECK(ipc_pending_pump(&c.pending,s,true,old)==IPC_OK);
+  seed.from=-1;seed.to=0;seed.origin_sid=1;
+  CHECK(master_send_one(0,s,&seed,message_real_length(&seed))==IPC_OK);
+  mss_message_t ack{};ack.cmd=SEED_ENSURE;ack.from=-1;ack.to=0;ack.request_id=1;
+  CHECK(master_send_one(0,s,&ack,message_real_length(&ack))==IPC_OK);
+  mss_message_t received{};
+  auto status=cmss_client_try_fetch(&c,&received);
+  fprintf(stderr,"mixed SYNC/ACK status=%s pending_acks=%zu\n",ipc_status_name(status),c.pending.pending_ack_count);
+  CHECK(status==IPC_OK&&received.cmd==SYNC_SEED&&c.pending.pending_ack_count==0);
+  CHECK(cmss_client_try_fetch(&c,&received)==IPC_EMPTY);
+  ipc_pending_clear(&c.pending);
+  // More than the old 64-message scan, FIFO imports, BUSY recovery and true failure.
+  for(int scenario=0;scenario<7;++scenario) {
+    auto *q=(shared_data_t*)mmap(nullptr,sizeof(shared_data_t),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    CHECK(q!=MAP_FAILED);shared_data_init(2,q);auto peer=local(q,0);peer.next_request=2;
+    seed.from=0;seed.to=-1;seed.request_id=1;
+    CHECK(ipc_pending_add(&peer.pending,0,&seed,SEED_ENSURE,old,0)==IPC_OK);
+    auto enqueue=[&](mss_message_t &m){CHECK(master_send_one(0,q,&m,message_real_length(&m))==IPC_OK);};
+    if(scenario==0)enqueue(ack); // ACK-first control
+    for(unsigned id=10;id<13;++id){seed.from=-1;seed.to=0;seed.request_id=id;enqueue(seed);}
+    if(scenario==1) {
+      auto duplicate=ack;duplicate.request_id=2;
+      for(int i=0;i<70;++i)enqueue(duplicate);
+    }
+    if(scenario!=3)enqueue(ack);
+    if(scenario==2)CHECK(ipc_try_lock(&q->ring_bufs[0].state.mutex)==IPC_OK);
+    if(scenario==4)peer.pending.budget=peer.pending.bytes; // combined inbox/outbox budget
+    if(scenario==5)__atomic_store_n(&q->stopping,1,__ATOMIC_RELEASE);
+    if(scenario==6) {
+      seed_info_t report{};strcpy(report.seed_file_name,"queue/new");
+      auto status=cmss_client_send_seed(&peer,&report);
+      fprintf(stderr,"new send after arrived old ACK: %s\n",ipc_status_name(status));
+      CHECK(status==IPC_OK);
+      auto new_ack=ack;new_ack.request_id=peer.next_request;enqueue(new_ack);
+    }
+    auto result=cmss_client_try_fetch(&peer,&received);
+    if(scenario==2) {
+      CHECK(result==IPC_EMPTY&&!peer.failed);
+      CHECK(sem_post(&q->ring_bufs[0].state.mutex)==0);
+      result=cmss_client_try_fetch(&peer,&received);
+    }
+    if(scenario==3)CHECK(result==IPC_TIMEOUT&&peer.failed);
+    else if(scenario==4)CHECK(result==IPC_BUDGET&&peer.failed);
+    else {
+      CHECK(result==IPC_OK&&received.request_id==10&&peer.pending.pending_ack_count==0);
+      CHECK(cmss_client_try_fetch(&peer,&received)==IPC_OK&&received.request_id==11);
+      CHECK(cmss_client_try_fetch(&peer,&received)==IPC_OK&&received.request_id==12);
+      CHECK(cmss_client_try_fetch(&peer,&received)==IPC_EMPTY&&peer.pending.bytes==0);
+    }
+    ipc_pending_clear(&peer.pending);CHECK(peer.pending.bytes==0&&peer.pending.pending_items==0);
+    shared_data_dtor(2,q);CHECK(!munmap(q,sizeof(*q)));
+  }
+  puts("PASS: arrived ACK behind SYNC is consumed before request timeout");
+}
 int main(int argc,char **argv) {
   CHECK(argc==3);alarm(15);std::string path=std::string(argv[2])+"/ipc-session-XXXXXX";
   CHECK(mkdtemp(path.data()));CHECK(!chdir(path.c_str()));CHECK(!mkdir("master",0700));
@@ -108,6 +169,7 @@ int main(int argc,char **argv) {
   s->msg_que.state.capacity=257;for(int i=0;i<3;++i)s->ring_bufs[i].state.capacity=257;
   if(!strcmp(argv[1],"saturation"))saturation(s);
   else if(!strcmp(argv[1],"duplicates"))duplicates(s);
+  else if(!strcmp(argv[1],"mixed"))mixed_confirmations(s);
   else { CHECK(!strcmp(argv[1],"limits"));limits(s); }
   shared_data_dtor(3,s);CHECK(!munmap(s,sizeof(*s)));return 0;
 }

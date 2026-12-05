@@ -49,8 +49,11 @@ $(OUT)/checks/test-bounds-metrics: tests/instrumentation/test-bounds-metrics.cpp
 test-observability-e2e: $(OUT)/cmss $(OUT)/cmss-launch $(OUT)/checks/shutdown-client $(OUT)/checks/sync-fuzzer $(OUT)/checks/sync-ipc $(OUT)/checks/rtsp-endpoint-server
 	python3 tests/e2e/test_observability_e2e.py --binaries $(OUT) $(OBS_ARGS)
 .PHONY: test-network-isolation
-test-network-isolation: $(OUT)/checks/test-network-isolation $(OUT)/cmss-launch
+test-network-isolation: $(OUT)/checks/test-network-isolation $(OUT)/cmss-launch $(OUT)/checks/launch-state-race.so
 	$< $(abspath $(OUT)) $(OUT)/checks
+$(OUT)/checks/launch-state-race.so: tests/instrumentation/launch-state-race.c $(OBJ)/config
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -shared -fPIC $< -o $@ -ldl
 $(OUT)/checks/test-network-isolation: tests/instrumentation/test-network-isolation.cpp $(OBJ)/tests/instrumentation/test-rtsp-adapter.o $(OBJ)/src/cmss/master.o $(OBJ)/src/afl/fuzz/adapter.o $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ -lcrypto -pthread
@@ -99,6 +102,7 @@ test-ipc: $(OUT)/checks/test-ipc $(OUT)/checks/test-ipc-session
 	$(OUT)/checks/test-ipc
 	$(OUT)/checks/test-ipc-session saturation $(OUT)/checks
 	$(OUT)/checks/test-ipc-session duplicates $(OUT)/checks
+	$(OUT)/checks/test-ipc-session mixed $(OUT)/checks
 	$(OUT)/checks/test-ipc-session limits $(OUT)/checks
 $(OUT)/checks/test-ipc: tests/instrumentation/test-ipc.c $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)

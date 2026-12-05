@@ -333,11 +333,50 @@ static void test_queue_hwm_and_metrics_latency(const fs::path &scratch) {
   puts("PASS: queue HWM, pending counters, separated discovery/import, and 3-stage latencies");
 }
 
+static void test_pending_wait_latency(void) {
+  for (bool busy : {false, true}) {
+    auto *s = static_cast<shared_data_t *>(mmap(nullptr,sizeof(shared_data_t),
+        PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0));
+    CHECK(s != MAP_FAILED);shared_data_init(2,s);
+    cmss_client_t c{};c.shada=s;c.sid=0;c.ring_buf=&s->ring_bufs[0];
+    c.msg_que=&s->msg_que;c.cvg_map=&s->cvg_map;
+    s->msg_que.state.capacity=512;
+    char filler[400]{};
+    if (busy) CHECK(ipc_try_lock(&s->msg_que.state.mutex)==IPC_OK);
+    else CHECK(msg_queue_push_msg(&s->msg_que,filler,sizeof(filler))==IPC_OK);
+    seed_info_t seed{};strcpy(seed.seed_file_name,"queue/id:000000");
+    uint64_t generated=ipc_now_ms();
+    CHECK(cmss_client_send_seed_at(&c,&seed,generated)==IPC_OK);
+    fprintf(stderr,"pending %s: premature gen_enq_count=%llu\n",busy?"BUSY":"FULL",
+            (unsigned long long)s->metrics[0].gen_enq_count);
+    CHECK(s->metrics[0].gen_enq_count==0);
+    int length=0;char drain[512];
+    if (busy) CHECK(sem_post(&s->msg_que.state.mutex)==0);
+    else CHECK(msg_queue_try_get_msg(&s->msg_que,drain,sizeof(drain),&length)==IPC_OK);
+    // Explicit monotonic clock parameter makes the 5s wait deterministic.
+    CHECK(ipc_pending_pump(&c.pending,s,true,generated+5000)==IPC_OK);
+    cmss_client_sync_metrics(&c);
+    mss_message_t first{}, retry{};
+    CHECK(msg_queue_try_get_msg(&s->msg_que,(char*)&first,sizeof(first),&length)==IPC_OK);
+    CHECK(first.created_ms==generated && first.enqueued_ms==generated+5000);
+    CHECK(s->metrics[0].gen_enq_count==1 && s->metrics[0].gen_enq_sum_ms==5000 &&
+          s->metrics[0].gen_enq_max_ms==5000);
+    CHECK(ipc_pending_pump(&c.pending,s,true,generated+5000+CMSS_RETRY_MS)==IPC_OK);
+    cmss_client_sync_metrics(&c);
+    CHECK(msg_queue_try_get_msg(&s->msg_que,(char*)&retry,sizeof(retry),&length)==IPC_OK);
+    CHECK(retry.enqueued_ms==first.enqueued_ms && s->metrics[0].gen_enq_count==1 &&
+          s->metrics[0].gen_enq_sum_ms==5000);
+    ipc_pending_clear(&c.pending);shared_data_dtor(2,s);munmap(s,sizeof(*s));
+  }
+  puts("PASS: FULL/BUSY wait belongs to first enqueue latency and retries preserve timestamp/sample");
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 3);
   alarm(20);
   test_startup_arg_and_path_bounds(fs::path(argv[1]), fs::path(argv[2]));
   test_capacity_128_and_registration_bounds();
   test_queue_hwm_and_metrics_latency(fs::path(argv[2]));
+  test_pending_wait_latency();
   return 0;
 }

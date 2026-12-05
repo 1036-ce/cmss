@@ -18,7 +18,9 @@ void test_rtsp_adapter(void);
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -165,12 +167,15 @@ static void test_instance_slots_and_endpoints(void) {
 }
 
 static int run_launcher_cmd(const std::string &launcher, const std::vector<std::string> &args,
-                            const char *slot_env) {
+                            const char *slot_env, const fs::path &cwd = {},
+                            const std::vector<std::pair<std::string, std::string>> &env = {}) {
   pid_t pid = fork();
   CHECK(pid >= 0);
   if (!pid) {
+    if (!cwd.empty() && chdir(cwd.c_str()) != 0) _exit(126);
     if (slot_env) setenv(CMSS_INSTANCE_ENV, slot_env, 1);
     else unsetenv(CMSS_INSTANCE_ENV);
+    for (const auto &kv : env) CHECK(setenv(kv.first.c_str(), kv.second.c_str(), 1) == 0);
     std::vector<char *> argv;
     argv.push_back(const_cast<char *>(launcher.c_str()));
     for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
@@ -181,6 +186,110 @@ static int run_launcher_cmd(const std::string &launcher, const std::vector<std::
   int status = 0;
   CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
   return WEXITSTATUS(status);
+}
+
+static void test_launch_state_files(const fs::path &bin_dir, const fs::path &scratch_base) {
+  std::string pattern = fs::absolute(scratch_base / "launch-state-XXXXXX").string();
+  CHECK(mkdtemp(pattern.data()));
+  fs::path root(pattern);
+  fs::create_directories(root / "input");
+  fs::create_directories(root / "input1");
+  fs::create_directories(root / "work0");
+  fs::create_directories(root / "work1");
+  uint16_t p0 = pick_free_tcp_port(nullptr), p1 = pick_free_tcp_port(nullptr);
+  while (p0 == p1) p1 = pick_free_tcp_port(nullptr);
+  fs::path config = root / "launch.conf";
+  auto configure = [&](const fs::path &state0, const fs::path &state1 = {}) {
+    std::string text = "[task]\ninstances=2\nadapter=none\n";
+    for (int sid = 0; sid < 2; ++sid) {
+      text += "[instance." + std::to_string(sid) + "]\nprotocol=tcp\nhost=127.0.0.1\nport=" +
+              std::to_string(sid ? p1 : p0) + "\ninput_dir=" +
+              (root / (sid ? "input1" : "input")).string() +
+              "\nfuzzer=/usr/bin/true\ntarget=/usr/bin/true\nresource=" +
+              (root / (sid ? "work1" : "work0")).string() + "\n";
+      const auto &state = sid ? state1 : state0;
+      if (!state.empty()) text += "state_file=" + state.string() + "\n";
+    }
+    write_text(config, text);
+  };
+  auto run = [&](bool validate, const char *sid = "0") {
+    std::vector<std::string> args;
+    if (validate) args.push_back("--validate");
+    args.push_back(config.string());
+    return run_launcher_cmd((bin_dir / "cmss-launch").string(), args, sid, root);
+  };
+  fs::path sentinel = root / "existing.json";
+  write_text(sentinel, "KEEP_ORIGINAL\n");
+  struct stat before{}, after{};
+  CHECK(lstat(sentinel.c_str(), &before) == 0);
+  configure(sentinel);
+  CHECK(run(true) != 0);
+  int result = run(false);
+  CHECK(lstat(sentinel.c_str(), &after) == 0);
+  std::ifstream in(sentinel);
+  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  fprintf(stderr, "state-file existing sentinel: exit=%d unchanged=%d same_inode=%d\n",
+          result, content == "KEEP_ORIGINAL\n", before.st_ino == after.st_ino);
+  CHECK(result != 0 && content == "KEEP_ORIGINAL\n" && before.st_ino == after.st_ino);
+
+  for (const fs::path &existing : {root / "input/seed", root / "work1/existing.json",
+                                  root / "master.log"}) {
+    write_text(existing, "KEEP_ORIGINAL\n");
+    CHECK(lstat(existing.c_str(), &before) == 0);
+    configure(existing);
+    CHECK(run(true) != 0 && run(false) != 0);
+    CHECK(lstat(existing.c_str(), &after) == 0);
+    std::ifstream saved(existing);
+    std::string bytes((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+    CHECK(bytes == "KEEP_ORIGINAL\n" && before.st_ino == after.st_ino && before.st_dev == after.st_dev);
+  }
+  fs::create_directory_symlink(root / "work1", root / "peer-alias");
+
+  // Paths can be invalid even before a target or peer creates its resources.
+  for (const fs::path &path : {
+      root / "input/future.json", root / "input1/future.json", root / "work1/future.json",
+      root / "work0/../work1/normalized.json", root / "peer-alias/new.json", root / "master/new.json",
+      root / "fuzzer0/new.json", root / "fuzzer1/new.json", root / "slave0.log",
+      root / "cvg_map", root / "cvg_map.partial", root / "cvg_map.tmp",
+      root / "cvg_map.partial.tmp", root / ".cmss-task.lock"}) {
+    configure(path);
+    int validation = run(true);
+    fprintf(stderr, "state-file protected path %s: validate=%d\n", path.c_str(), validation);
+    CHECK(validation != 0 && run(false) != 0 && !fs::exists(path));
+  }
+  configure(root / "new-parent", root / "new-parent/state.json");
+  CHECK(run(true) != 0 && run(false) != 0 && !fs::exists(root / "new-parent"));
+  configure(root / "shared-state.json", root / "shared-state.json");
+  CHECK(run(true) != 0 && !fs::exists(root / "shared-state.json"));
+
+  // Insert a real competing file immediately before the publication syscall.
+  fs::path raced = root / "work0/raced.json";
+  fs::path foreign_tmp = root / "work0/foreign.tmp.keep";
+  write_text(foreign_tmp, "KEEP_FOREIGN_TEMP\n");
+  CHECK(lstat(foreign_tmp.c_str(), &before) == 0);
+  configure(raced);
+  CHECK(run(true) == 0);
+  int race_result = run_launcher_cmd((bin_dir / "cmss-launch").string(), {config.string()}, "0", root,
+      {{"LD_PRELOAD", (bin_dir / "checks/launch-state-race.so").string()},
+       {"CMSS_TEST_STATE_RACE", raced.string()}});
+  std::ifstream race_content(raced);
+  std::string race_bytes((std::istreambuf_iterator<char>(race_content)), std::istreambuf_iterator<char>());
+  fprintf(stderr, "state-file publication race: exit=%d sentinel_preserved=%d\n",
+          race_result, race_bytes == "RACING_OWNER\n");
+  CHECK(race_result != 0 && race_bytes == "RACING_OWNER\n");
+  for (const auto &entry : fs::directory_iterator(root / "work0")) {
+    CHECK(entry.path().filename().string().find("raced.json.tmp.") != 0);
+  }
+  CHECK(lstat(foreign_tmp.c_str(), &after) == 0 && before.st_ino == after.st_ino);
+  std::ifstream foreign_content(foreign_tmp);
+  std::string foreign_bytes((std::istreambuf_iterator<char>(foreign_content)), std::istreambuf_iterator<char>());
+  CHECK(foreign_bytes == "KEEP_FOREIGN_TEMP\n");
+
+  // Runtime validation of slot 1 must tolerate slot 0's own published state.
+  configure(root / "work0/state.json", root / "work1/state.json");
+  CHECK(run(true) == 0 && run(false) == 0 && run(false, "1") == 0);
+  CHECK(fs::is_regular_file(root / "work0/state.json") && fs::is_regular_file(root / "work1/state.json"));
+  puts("PASS: state-file existing data, protected paths, publication race and independent slots");
 }
 
 static void test_launch_validation(const fs::path &bin_dir, const fs::path &scratch_base) {
@@ -310,5 +419,6 @@ int main(int argc, char **argv) {
   test_instance_slots_and_endpoints();
   test_rtsp_adapter();
   test_launch_validation(fs::path(argv[1]), fs::path(argv[2]));
+  test_launch_state_files(fs::path(argv[1]), fs::path(argv[2]));
   return 0;
 }

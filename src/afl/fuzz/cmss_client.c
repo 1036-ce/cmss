@@ -38,6 +38,9 @@ void cmss_client_sync_metrics(cmss_client_t *c) {
   __atomic_store_n(&m->msg_retries, c->pending.retries, __ATOMIC_RELEASE);
   __atomic_store_n(&m->pending_ack_count, c->pending.pending_ack_count, __ATOMIC_RELEASE);
   __atomic_store_n(&m->pending_bytes_hwm, c->pending.bytes_high_water, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->gen_enq_count, c->pending.gen_enq_count, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->gen_enq_sum_ms, c->pending.gen_enq_sum_ms, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->gen_enq_max_ms, c->pending.gen_enq_max_ms, __ATOMIC_RELEASE);
   __atomic_store_n(&m->last_activity_ms, ipc_now_ms(), __ATOMIC_RELEASE);
 }
 
@@ -105,12 +108,19 @@ ipc_status_t cmss_client_connect(cmss_client_t *c) {
   log_info("slave %d send ARGS_ENSURE request=%llu", c->sid, (unsigned long long)c->config_request);
   return IPC_OK;
 }
-ipc_status_t cmss_client_try_fetch(cmss_client_t *c, mss_message_t *msg) {
+static ipc_status_t receive_downlink(cmss_client_t *c) {
   if (c->failed || shared_data_failed(c->shada)) return fail(c, IPC_ERROR);
-  /* Read confirmations before applying their timeout, even after a long run. */
-  for (unsigned i = 0; i < 64; ++i) {
+  mss_message_t incoming;
+  mss_message_t *msg = &incoming;
+  /* A ring contains at most this many minimum-sized frames. Scanning that
+     bounded prefix reaches every ACK already queued on entry, even if new
+     producers keep filling the ring. Defer imports in the same 4MiB budget. */
+  const unsigned scan_limit = RING_BUF_SIZE / (sizeof(int) + offsetof(mss_message_t, data));
+  bool busy = false;
+  for (unsigned i = 0; i < scan_limit; ++i) {
     ipc_status_t status = slave_try_fetch(c->ring_buf, msg);
     if (status == IPC_BUSY) {
+      busy = true;
       if (!c->busy_since) c->busy_since = ipc_now_ms();
       if (ipc_now_ms() - c->busy_since >= CMSS_REQUEST_TIMEOUT_MS) {
         log_error("slave %d downlink lock timeout", c->sid); return fail(c, IPC_TIMEOUT);
@@ -130,14 +140,21 @@ ipc_status_t cmss_client_try_fetch(cmss_client_t *c, mss_message_t *msg) {
       if (client_metrics_ready(c)) {
         __atomic_fetch_add(&c->shada->metrics[c->sid].msg_received, 1u, __ATOMIC_RELEASE);
       }
-      status = ipc_pending_pump(&c->pending, c->shada, true, ipc_now_ms());
-      cmss_client_sync_metrics(c);
-      return status == IPC_OK ? IPC_OK : fail(c, status);
+      status = ipc_pending_defer(&c->pending, msg);
+      if (status != IPC_OK) return fail(c, status);
     } else return fail(c, IPC_INVALID);
   }
-  ipc_status_t status = ipc_pending_pump(&c->pending, c->shada, true, ipc_now_ms());
+  return busy ? IPC_BUSY : IPC_OK;
+}
+ipc_status_t cmss_client_try_fetch(cmss_client_t *c, mss_message_t *msg) {
+  ipc_status_t received = receive_downlink(c);
+  if (received != IPC_OK && received != IPC_BUSY) return received;
+  /* When the ring lock is busy we cannot yet inspect arrived ACKs. Its own
+     bounded lock deadline applies; resume request deadlines after inspection. */
+  ipc_status_t status = received == IPC_BUSY ? IPC_OK : ipc_pending_pump(&c->pending, c->shada, true, ipc_now_ms());
   cmss_client_sync_metrics(c);
-  return status == IPC_OK ? IPC_EMPTY : fail(c, status);
+  if (status != IPC_OK) return fail(c, status);
+  return ipc_pending_take_deferred(&c->pending, msg);
 }
 bool cmss_client_register_endpoint(cmss_client_t *c, uint8_t protocol, const char *host,
                                    uint16_t port, uint16_t source_port) {
@@ -154,24 +171,22 @@ bool cmss_client_update_coverage(cmss_client_t *c, const uint8_t *bits) {
   return slave_update_cvg_map(c->cvg_map, bits);
 }
 ipc_status_t cmss_client_send_seed_at(cmss_client_t *c, const seed_info_t *seed, uint64_t created_ms) {
+  ipc_status_t received = receive_downlink(c);
+  if (received != IPC_OK && received != IPC_BUSY) return received;
   if (c->next_request == UINT64_MAX) return fail(c, IPC_INVALID);
   uint64_t now = ipc_now_ms();
   uint64_t origin_ms = created_ms ? created_ms : now;
   mss_message_t msg = {.cmd = SYNC_SEED, .from = c->sid, .to = -1,
     .len = sizeof(*seed), .request_id = ++c->next_request,
-    .created_ms = origin_ms, .enqueued_ms = now, .origin_sid = c->sid};
+    .created_ms = origin_ms, .origin_sid = c->sid};
   memcpy(msg.data, seed, sizeof(*seed));
   if (message_validate(&msg, message_real_length(&msg), c->shada->slave_count) != IPC_OK) return fail(c, IPC_INVALID);
   ipc_status_t status = ipc_pending_add(&c->pending, 0, &msg, SEED_ENSURE, now, 0);
-  if (status == IPC_OK) status = ipc_pending_pump(&c->pending, c->shada, true, now);
+  if (status == IPC_OK && received != IPC_BUSY) status = ipc_pending_pump(&c->pending, c->shada, true, now);
   if (status == IPC_OK && client_metrics_ready(c)) {
-    uint64_t done = ipc_now_ms();
-    uint64_t gen_enq = done >= origin_ms ? (done - origin_ms) : 0;
-    cmss_instance_metrics_t *m = &c->shada->metrics[c->sid];
-    record_latency_sample(&m->gen_enq_count, &m->gen_enq_sum_ms, &m->gen_enq_max_ms, gen_enq);
     cmss_client_sync_metrics(c);
-    log_debug("slave %d: queued SYNC_SEED request=%llu gen_enq_ms=%llu",
-              c->sid, (unsigned long long)msg.request_id, (unsigned long long)gen_enq);
+    log_debug("slave %d: pending SYNC_SEED request=%llu",
+              c->sid, (unsigned long long)msg.request_id);
   }
   return status == IPC_OK ? status : fail(c, status);
 }

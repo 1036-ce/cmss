@@ -51,7 +51,7 @@ def run_case(args, output, phase):
             (directory / "base").write_bytes(b"OPTIONS /base RTSP/1.0\r\nCSeq: 1\r\n\r\n")
             commands.append([stdbuf, "-oL", str(args.fuzzer), "-i", directory.name,
                              "-N", f"tcp://127.0.0.1/{port}", "-P", "RTSP", "-D", "10000",
-                             "-t", "1000", "-m", "none", str(case.runtime / "testOnDemandRTSPServer"),
+                             "-t", "30000" if phase == "mixed" else "1000", "-m", "none", str(case.runtime / "testOnDemandRTSPServer"),
                              str(port), f"wire{slot}"])
         config["commands"] = commands; config_path.write_text(json.dumps(config)+"\n")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AFL_", "CMSS_SYNC_"))}
@@ -59,6 +59,7 @@ def run_case(args, output, phase):
                    AFL_SKIP_CPUFREQ="1", AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES="1",
                    CMSS_SYNC_MODE="main" if phase == "main" else "mutation")
         if phase == "stop": env["CMSS_SYNC_STOP_IMPORT"] = "1"
+        if phase == "mixed": env["CMSS_SYNC_MIXED_ACK"] = "1"
         with (case.runtime / "process.log").open("w") as log:
             case.process = subprocess.Popen([str(args.binaries / "cmss"), "2", str(launcher)],
                                             cwd=case.runtime, env=env, stdout=log, stderr=log,
@@ -107,7 +108,17 @@ def run_case(args, output, phase):
         if len(published_name.encode()) >= 128: raise RuntimeError("Archive path exceeds wire capacity")
         seed.unlink()
         result.update(source_deleted_before_import=True, published_archive=published_name)
+        if phase == "mixed":
+            (case.runtime / "test-sync-report").write_bytes(sample)
+            pending_before = int(ipc("pending", 1))
+            mixed_start = time.monotonic()
         (case.runtime / f"test-sync-release-{receiver}").touch()
+        if phase == "mixed":
+            wait_for(lambda: (case.runtime / f"test-sync-mixed-sent-{receiver}").exists(),
+                     5, "real receiver's own numbered report")
+            wait_for(lambda: int(ipc("pending", 1)) > pending_before,
+                     5, "ACK queued behind the existing SYNC during target execution")
+            result["mixed_ack_queued_after_sync"] = True
         receiver_log = case.runtime / "slave1.log"
         if phase == "stop":
             wait_for(lambda: not Path(f"/proc/{receiver}").exists() or process_info(receiver)["state"] == "Z",
@@ -118,7 +129,11 @@ def run_case(args, output, phase):
                 text = receiver_log.read_text()
                 if process_info(receiver)["state"] == "Z": raise RuntimeError("Receiver exited before import")
                 return expression.search(text)
-            accepted = wait_for(admitted, 8, "receiver replay and queue admission")
+            accepted = wait_for(admitted, 35 if phase == "mixed" else 8, "receiver replay and queue admission")
+            if phase == "mixed":
+                result["mixed_pause_seconds"] = time.monotonic() - mixed_start
+                if result["mixed_pause_seconds"] < 20:
+                    raise RuntimeError("Mixed ACK scenario did not cross the real request deadline")
             if int(accepted.group(1)) != 1: raise RuntimeError("Unexpected import accounting")
             if phase == "mutation":
                 text = receiver_log.read_text()
@@ -180,7 +195,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", type=Path, default=ROOT / "target/release")
     parser.add_argument("--fuzzer", type=Path)
-    parser.add_argument("--phase", choices=("main", "mutation", "stop", "all"), default="all")
+    parser.add_argument("--phase", choices=("main", "mutation", "stop", "mixed", "all"), default="all")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(); args.binaries = args.binaries.resolve()
     args.fuzzer = args.fuzzer.resolve() if args.fuzzer else args.binaries / "checks/sync-fuzzer"
@@ -192,7 +207,7 @@ def main():
         output = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="propagation-", dir=base))
         if args.output: output.mkdir(parents=True, exist_ok=False)
         before = manifest(source_files()); results = []
-        for phase in ("main", "mutation", "stop") if args.phase == "all" else (args.phase,):
+        for phase in ("main", "mutation", "stop", "mixed") if args.phase == "all" else (args.phase,):
             directory = output / phase if args.phase == "all" else output
             if args.phase == "all": directory.mkdir()
             results.append(run_case(args, directory, phase)); print(phase, results[-1]["status"], flush=True)

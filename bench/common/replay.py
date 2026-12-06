@@ -282,7 +282,7 @@ def run(config, manifest, output, target_name, target_root=Path("/opt/cmss/bench
                     _startup_timeout_seconds=config["bench"]["startup_timeout_seconds"],
                     _shutdown_timeout_seconds=config["bench"]["shutdown_timeout_seconds"])
     result = {"status": "FAIL", "source_root": str(source), "sample_every": settings["sample_every"],
-              "scope": "Deduplicated union of all fuzzer replayable queues; crashes/hangs excluded",
+              "scope": "Authoritative deduplicated master/replayable-queue; crashes/hangs excluded",
               "invalid_files": manifest["invalid_files"], "samples": [], "timeline": []}
     if gcov_workdir is not None:
         result["gcov_object_directory"] = str(gcov_workdir)

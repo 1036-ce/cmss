@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bench.common import catalog, config, execution, replay
+from bench.common import catalog, config, execution, fuzz, replay
 
 
 def sequence(*parts):
@@ -25,14 +25,14 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 catalog.messages(data)
 
-    def test_union_deduplicates_content_but_retains_both_sources(self):
+    def test_master_queue_deduplicates_content_and_retains_both_sources(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             runtime = root / "runtime"
-            for sid in range(2):
-                directory = runtime / f"fuzzer{sid}/replayable-queue"
-                directory.mkdir(parents=True)
-                (directory / "id:000000,orig:seed").write_bytes(sequence(b"OPTIONS test\r\n\r\n"))
+            directory = runtime / "master/replayable-queue"
+            directory.mkdir(parents=True)
+            (directory / "id:000000,orig:sid0").write_bytes(sequence(b"OPTIONS test\r\n\r\n"))
+            (directory / "id:000001,src:sid1").write_bytes(sequence(b"OPTIONS test\r\n\r\n"))
             collector = catalog.Catalog(runtime, root / "catalog")
             collector.scan("startup")
             value = collector.save()
@@ -43,12 +43,41 @@ class CatalogTests(unittest.TestCase):
     def test_invalid_final_sample_is_reported_not_silently_skipped(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            directory = root / "runtime/fuzzer0/replayable-queue"
+            directory = root / "runtime/master/replayable-queue"
             directory.mkdir(parents=True)
             (directory / "broken").write_bytes(struct.pack("<I", 99) + b"x")
+            (directory / "empty").write_bytes(b"")
             collector = catalog.Catalog(root / "runtime", root / "catalog")
             collector.scan("final_snapshot", final=True)
-            self.assertIn("fuzzer0/replayable-queue/broken", collector.save()["invalid_files"])
+            invalid = collector.save()["invalid_files"]
+            self.assertIn("master/replayable-queue/broken", invalid)
+            self.assertIn("master/replayable-queue/empty", invalid)
+
+    def test_missing_master_queue_and_snapshot_metrics_ignore_ipsm_and_hidden(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            collector = catalog.Catalog(runtime, root / "catalog")
+            collector.scan("startup")
+            self.assertEqual(collector.save()["sequences"], [])
+
+            (runtime / "master").mkdir()
+            (runtime / "master/ipsm.dot").write_text("digraph g {}\n")
+            qdir = runtime / "master/queue"
+            qdir.mkdir()
+            (qdir / ".tmp.123.hidden").write_bytes(b"ignore")
+            (qdir / "id:000000,orig:sid0").write_bytes(b"seed-a")
+            (qdir / "id:000001,src:sid1").write_bytes(b"seed-b")
+            f0 = runtime / "fuzzer0"
+            f0.mkdir()
+            (f0 / "fuzzer_stats").write_text(
+                "execs_done : 10\npaths_found : 2\npaths_imported : 0\n"
+                "paths_total : 2\nunique_crashes : 0\nunique_hangs : 0\n"
+            )
+            metrics = fuzz.snapshot_metrics(runtime, 1)
+            self.assertEqual(metrics["master_files"], 2)
+            self.assertEqual(metrics["master_unique_sha256"], 2)
 
 
 class ReplayTests(unittest.TestCase):

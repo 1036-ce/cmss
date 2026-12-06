@@ -18,7 +18,8 @@ SHM = Path("/dev/shm/mss_shm")
 
 def snapshot_metrics(runtime, count):
     values = [stats(runtime / f"fuzzer{sid}/fuzzer_stats") for sid in range(count)]
-    master = [path for path in (runtime / "master").glob("*") if path.is_file()]
+    qdir = runtime / "master/queue"
+    master = [path for path in qdir.glob("*") if path.is_file() and not path.name.startswith(".")] if qdir.is_dir() else []
     return {"per_instance": values,
             "totals": {key: sum(int(row[key]) for row in values)
                        for key in ("execs_done", "paths_found", "paths_imported", "paths_total",
@@ -80,7 +81,7 @@ def run(config, count, duration, output, target_name):
                 if info(record["pid"])["state"] in "ZTXt":
                     raise RuntimeError("A launcher or fuzzer exited during startup")
             pids = [record["pid"] for record in records]
-            catalog.scan("startup", pids)
+            catalog.scan("startup", [process.pid, *pids])
             current = []
             for sid in range(count):
                 log, path = runtime / f"slave{sid}.log", runtime / f"fuzzer{sid}/fuzzer_stats"
@@ -138,7 +139,7 @@ def run(config, count, duration, output, target_name):
                     previous[index], changed[index] = value, now
                 elif now - changed[index] >= settings["stalled_timeout_seconds"]:
                     raise RuntimeError(f"Fuzzer {pid} has stopped making read progress")
-            catalog.scan("fuzzing", pids)
+            catalog.scan("fuzzing", [process.pid, *pids])
             elapsed = time.monotonic() - start
             samples.append({"seconds": elapsed, "rchar": previous.copy()})
             write_json(output / "state.json", {"phase": "fuzzing", "seconds": elapsed,
@@ -163,14 +164,16 @@ def run(config, count, duration, output, target_name):
         result["normal_exit_markers"] = markers
         if markers != count or any(end <= begin for begin, end in zip(result["initial_execs"], final)):
             raise RuntimeError("Not all fuzzers finished normally with execution growth")
-        for path in [runtime / "cvg_map", *(runtime / f"fuzzer{sid}/fuzz_bitmap" for sid in range(count))]:
-            if not path.is_file() or path.stat().st_size != 65536:
-                raise RuntimeError(f"Coverage bitmap was not fully exported: {path}")
+        cvg_path = runtime / "cvg_map"
+        if not cvg_path.is_file() or cvg_path.stat().st_size != 65536:
+            raise RuntimeError(f"Global coverage bitmap was not fully exported: {cvg_path}")
+        master_log_text = (runtime / "master.log").read_text() if (runtime / "master.log").is_file() else ""
         result["seed_sync_observations"] = {
-            "announcements": (runtime / "master.log").read_text().count("receive SYNC_SEED"),
-            "received_per_instance": [(runtime / f"slave{sid}.log").read_text().count("receive seed ")
-                                       for sid in range(count)],
-            "scope": "Observed CMSS messages/imports and shared paths; not a proof of all seed-import semantics"}
+            "bootstrap_ready": "bootstrap ready" in master_log_text,
+            "final_metrics_summary": "master: metrics summary final=1" in master_log_text,
+            "master_replayable_seeds": len(list((runtime / "master/replayable-queue").glob("*")))
+            if (runtime / "master/replayable-queue").is_dir() else 0,
+            "scope": "Observed centralized CMSS scheduler summary and master/replayable-queue artifacts"}
         result["status"] = "PASS"
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         result["reason"] = str(error) or "Interrupted"

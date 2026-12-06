@@ -127,6 +127,9 @@ struct master_session {
   uint64_t uplink_received = 0, seeds_received = 0, seeds_archived = 0;
   uint64_t seeds_deduped = 0, seeds_failed = 0, downlink_broadcasts = 0;
   uint64_t get_seed_requests = 0, seed_tasks_dispatched = 0;
+  uint64_t get_seed_served[MAX_PROCESS_CNT]{};
+  uint64_t submit_received[MAX_PROCESS_CNT]{};
+  uint32_t uplink_slot_hwm = 0, downlink_slot_hwm = 0;
   uint64_t stats_reports_merged = 0;
   uint64_t master_proc_count = 0, master_proc_sum_ms = 0, master_proc_max_ms = 0;
   uint64_t uplink_delay_count = 0, uplink_delay_sum_ms = 0, uplink_delay_max_ms = 0;

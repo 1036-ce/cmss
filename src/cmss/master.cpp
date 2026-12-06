@@ -200,9 +200,13 @@ static ipc_status_t acknowledge(shared_data_t *shared, const mss_message_t &rece
 }
 
 static bool write_all_exclusive(const std::string &path, const void *data, size_t len) {
-  int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+  size_t slash = path.find_last_of('/');
+  std::string dir = (slash == std::string::npos) ? "." : path.substr(0, slash);
+  std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+  std::string tmp = dir + "/.tmp." + std::to_string(getpid()) + "." + base;
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
   if (fd < 0) {
-    log_error("master: create file %s failed: %s", path.c_str(), strerror(errno));
+    log_error("master: create temp file %s failed: %s", tmp.c_str(), strerror(errno));
     return false;
   }
   const char *ptr = static_cast<const char *>(data);
@@ -211,7 +215,7 @@ static bool write_all_exclusive(const std::string &path, const void *data, size_
     ssize_t res = write(fd, ptr + written, len - written);
     if (res < 0 && errno == EINTR) continue;
     if (res <= 0) {
-      log_error("master: write file %s failed: %s", path.c_str(),
+      log_error("master: write file %s failed: %s", tmp.c_str(),
                 res ? strerror(errno) : "zero-byte write");
       ok = false;
       break;
@@ -219,10 +223,14 @@ static bool write_all_exclusive(const std::string &path, const void *data, size_
     written += static_cast<size_t>(res);
   }
   if (close(fd)) {
-    log_error("master: close file %s failed: %s", path.c_str(), strerror(errno));
+    log_error("master: close file %s failed: %s", tmp.c_str(), strerror(errno));
     ok = false;
   }
-  if (!ok) unlink(path.c_str());
+  if (ok && link(tmp.c_str(), path.c_str()) != 0) {
+    log_error("master: publish file %s failed: %s", path.c_str(), strerror(errno));
+    ok = false;
+  }
+  unlink(tmp.c_str());
   return ok;
 }
 
@@ -759,9 +767,14 @@ static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &m
   __atomic_thread_fence(__ATOMIC_RELEASE);
 
   cmss_slot_ref_t ref{static_cast<uint32_t>(off), 0};
-  sess.last_task_ref[msg.from] = ref;
-  ++sess.seed_tasks_dispatched;
-  return send_seed_task_msg(sess, msg.from, msg.request_id, ref);
+  ipc_status_t st = send_seed_task_msg(sess, msg.from, msg.request_id, ref);
+  if (st == IPC_OK) {
+    if (ref.payload_len > sess.downlink_slot_hwm) sess.downlink_slot_hwm = ref.payload_len;
+    sess.last_task_ref[msg.from] = ref;
+    ++sess.seed_tasks_dispatched;
+    ++sess.get_seed_served[msg.from];
+  }
+  return st;
 }
 
 static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &msg, cmd_t ack_cmd) {
@@ -785,6 +798,7 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
               msg.from, hdr.magic, hdr.seed_len, hdr.region_count, hdr.total_state_entries);
     return IPC_INVALID;
   }
+  if (ref.payload_len > sess.uplink_slot_hwm) sess.uplink_slot_hwm = ref.payload_len;
   const uint8_t *seed_ptr = slot + sizeof(hdr);
   const uint8_t *reg_ptr = seed_ptr + hdr.seed_len;
   const uint8_t *st_ptr = reg_ptr + static_cast<size_t>(hdr.region_count) * sizeof(cmss_wire_region_t);
@@ -1118,18 +1132,40 @@ ipc_status_t master_session::service(bool *did_work) {
       }
       if (status != IPC_OK) return status;
     } else if (msg.cmd == SUBMIT_SEED && configured[msg.from]) {
+      uint64_t proc_start = ipc_now_ms();
+      if (msg.enqueued_ms && proc_start >= msg.enqueued_ms) {
+        uint64_t uplink_ms = proc_start - msg.enqueued_ms;
+        ++uplink_delay_count;
+        uplink_delay_sum_ms += uplink_ms;
+        if (uplink_ms > uplink_delay_max_ms) uplink_delay_max_ms = uplink_ms;
+      }
       if (msg.request_id <= submit_accepted[msg.from]) {
         status = acknowledge_cmd(shared, msg.from, SUBMIT_ACK, msg.request_id, &pending);
       } else if (msg.request_id != submit_accepted[msg.from] + 1) {
         return IPC_INVALID;
       } else {
         ++seeds_received;
+        ++submit_received[msg.from];
         status = ingest_slot_seed(*this, msg, SUBMIT_ACK);
         if (status == IPC_OK) submit_accepted[msg.from] = msg.request_id;
         else ++seeds_failed;
       }
+      uint64_t proc_end = ipc_now_ms();
+      uint64_t proc_ms = proc_end >= proc_start ? (proc_end - proc_start) : 0;
+      ++master_proc_count;
+      master_proc_sum_ms += proc_ms;
+      if (proc_ms > master_proc_max_ms) master_proc_max_ms = proc_ms;
+      log_debug("master: processed SUBMIT_SEED from=%d request=%llu proc_ms=%llu",
+                msg.from, (unsigned long long)msg.request_id, (unsigned long long)proc_ms);
       if (status != IPC_OK) return status;
     } else if (msg.cmd == GET_SEED && configured[msg.from]) {
+      uint64_t proc_start = ipc_now_ms();
+      if (msg.enqueued_ms && proc_start >= msg.enqueued_ms) {
+        uint64_t uplink_ms = proc_start - msg.enqueued_ms;
+        ++uplink_delay_count;
+        uplink_delay_sum_ms += uplink_ms;
+        if (uplink_ms > uplink_delay_max_ms) uplink_delay_max_ms = uplink_ms;
+      }
       ++get_seed_requests;
       if (msg.request_id <= get_seed_accepted[msg.from]) {
         status = send_seed_task_msg(*this, msg.from, msg.request_id, last_task_ref[msg.from]);
@@ -1139,6 +1175,13 @@ ipc_status_t master_session::service(bool *did_work) {
         status = handle_get_seed(*this, msg);
         if (status == IPC_OK) get_seed_accepted[msg.from] = msg.request_id;
       }
+      uint64_t proc_end = ipc_now_ms();
+      uint64_t proc_ms = proc_end >= proc_start ? (proc_end - proc_start) : 0;
+      ++master_proc_count;
+      master_proc_sum_ms += proc_ms;
+      if (proc_ms > master_proc_max_ms) master_proc_max_ms = proc_ms;
+      log_debug("master: processed GET_SEED from=%d request=%llu proc_ms=%llu",
+                msg.from, (unsigned long long)msg.request_id, (unsigned long long)proc_ms);
       if (status != IPC_OK) return status;
     } else if (msg.cmd == REPORT_STATS && configured[msg.from]) {
       cmss_get_seed_req_t req{};
@@ -1167,14 +1210,17 @@ void master_session::log_metrics_summary(const process_supervisor &processes, bo
   uint64_t mproc_avg = master_proc_count ? (master_proc_sum_ms / master_proc_count) : 0;
   uint64_t uwait_avg = uplink_delay_count ? (uplink_delay_sum_ms / uplink_delay_count) : 0;
   log_info("master: metrics summary final=%d registered=%u/%d active=%zu uplink_rx=%llu seeds_rx=%llu "
-           "seeds_archived=%llu deduped=%llu failed=%llu broadcasts=%llu uplink_hwm=%d downlink_hwm_max=%d "
+           "seeds_archived=%llu deduped=%llu failed=%llu broadcasts=%llu get_seed_rx=%llu tasks_tx=%llu "
+           "pool=%zu states=%zu uplink_hwm=%d downlink_hwm_max=%d uplink_slot_hwm=%u downlink_slot_hwm=%u "
            "pending_acks=%zu pending_retries=%llu pending_dropped=%llu master_proc_avg_ms=%llu master_proc_max_ms=%llu "
            "uplink_wait_avg_ms=%llu uplink_wait_max_ms=%llu",
            final ? 1 : 0, registered, shared->slave_count, active_children,
            (unsigned long long)uplink_received, (unsigned long long)seeds_received,
            (unsigned long long)seeds_archived, (unsigned long long)seeds_deduped,
            (unsigned long long)seeds_failed, (unsigned long long)downlink_broadcasts,
-           uplink_hwm, downlink_hwm_max, pending.pending_ack_count,
+           (unsigned long long)get_seed_requests, (unsigned long long)seed_tasks_dispatched,
+           global_pool.size(), global_states.size(),
+           uplink_hwm, downlink_hwm_max, uplink_slot_hwm, downlink_slot_hwm, pending.pending_ack_count,
            (unsigned long long)pending.retries, (unsigned long long)pending.dropped_or_failed,
            (unsigned long long)mproc_avg, (unsigned long long)master_proc_max_ms,
            (unsigned long long)uwait_avg, (unsigned long long)uplink_delay_max_ms);
@@ -1202,11 +1248,14 @@ void master_session::log_metrics_summary(const process_supervisor &processes, bo
     uint64_t esum = __atomic_load_n(&m->e2e_sum_ms, __ATOMIC_ACQUIRE);
     uint64_t emax = __atomic_load_n(&m->e2e_max_ms, __ATOMIC_ACQUIRE);
     int dl_hwm = ipc_queue_high_water(&shared->ring_bufs[sid].state);
-    log_info("master: instance metrics sid=%d alive=%d execs=%llu discovered=%llu imported=%llu import_no_cov=%llu "
+    log_info("master: instance metrics sid=%d alive=%d execs=%llu tasks_served=%llu submits=%llu "
+             "discovered=%llu imported=%llu import_no_cov=%llu "
              "rejected=%llu sent=%llu retries=%llu received=%llu downlink_hwm=%d pending_acks=%llu pending_hwm_bytes=%llu "
              "last_activity_ms=%llu gen_enq_avg_ms=%llu gen_enq_max_ms=%llu recv_imp_avg_ms=%llu recv_imp_max_ms=%llu "
              "e2e_avg_ms=%llu e2e_max_ms=%llu",
-             sid, alive, (unsigned long long)execs, (unsigned long long)disc,
+             sid, alive, (unsigned long long)execs,
+             (unsigned long long)get_seed_served[sid], (unsigned long long)submit_received[sid],
+             (unsigned long long)disc,
              (unsigned long long)imp, (unsigned long long)no_cov, (unsigned long long)rej,
              (unsigned long long)sent, (unsigned long long)retries, (unsigned long long)received,
              dl_hwm, (unsigned long long)packs, (unsigned long long)phwm, (unsigned long long)last_act,

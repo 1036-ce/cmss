@@ -114,11 +114,10 @@ def run_case(args, root, mode):
             p0, p1 = pick_ports(2)
             make_inputs(runtime, 2, [p0, p1])
             conf = write_launch_conf(runtime, 2, "live555-rtsp", [p0, p1],
-                                     args.binaries / "checks/sync-fuzzer", server)
+                                     args.binaries / "afl-fuzz", server)
             env = base_env(args.binaries)
             if CMSS_SHM_NAME := os.environ.get("CMSS_SHM_NAME"):
                 env["CMSS_SHM_NAME"] = CMSS_SHM_NAME
-            env["CMSS_SYNC_MODE"] = "mutation"
             env["CMSS_LOG_LEVEL"] = "debug"
             env["CMSS_SUMMARY_INTERVAL_MS"] = "400"
 
@@ -127,83 +126,65 @@ def run_case(args, root, mode):
                                         cwd=runtime, env=env, stdout=log, stderr=log,
                                         start_new_session=True)
 
-            def sync_ready():
+            def fuzzers_ready():
                 if proc.poll() is not None:
                     raise RuntimeError("CMSS exited during startup")
                 recs = []
                 for idx in (0, 1):
                     sf = runtime / f"work{idx}/launched.json"
-                    if not sf.exists():
+                    if not sf.exists() or not (runtime / f"fuzzer{idx}/fuzzer_stats").exists():
                         return None
-                    r = json.loads(sf.read_text())
-                    if not (runtime / f"test-sync-ready-{r['pid']}").exists():
-                        return None
-                    recs.append(r)
+                    recs.append(json.loads(sf.read_text()))
                 return recs
 
-            records = wait_for(sync_ready, 25, "two sync fuzzers ready")
-            receiver_pid = records[1]["pid"]
+            records = wait_for(fuzzers_ready, 25, "two fuzzers ready")
             master_log = runtime / "master.log"
-            slave1_log = runtime / "slave1.log"
-
-            def ipc(*arguments):
-                return subprocess.check_output(
-                    [str(args.binaries / "checks/sync-ipc"), *map(str, arguments)],
-                    cwd=runtime, env=env, text=True, timeout=5).strip()
-
-            valid_seed = f"DESCRIBE rtsp://127.0.0.1:{p0}/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode()
-            bad_seed = b"DESCRIBE rtsp://192.0.2.1:8554/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n"
-            qdir = runtime / "source/queue"
-            qdir.mkdir(parents=True)
-            (qdir / "id:900001,good").write_bytes(valid_seed)
-            (qdir / "id:900002,bad").write_bytes(bad_seed)
-            ipc("notify", 0, "source/queue/id:900001,good", 1)
-            ipc("notify", 0, "source/queue/id:900002,bad", 2)
-            wait_for(lambda: len([p for p in (runtime / "master").iterdir() if p.is_file() and p.name.startswith("seed:")]) == 2, 5, "two seeds archived")
-            (runtime / f"test-sync-release-{receiver_pid}").touch()
-            wait_for(lambda: ("paths_imported=1" in slave1_log.read_text() and
-                              "reject sync seed" in slave1_log.read_text()),
-                     10, "one accepted and one rejected import")
-            wait_for(lambda: "master: metrics summary final=0" in master_log.read_text(),
-                     5, "periodic 400ms summary before shutdown")
+            wait_for(lambda: master_log.exists() and "master: metrics summary final=0" in master_log.read_text() and
+                     "processed GET_SEED" in master_log.read_text(),
+                     15, "periodic 400ms summary and GET_SEED trace")
 
             proc.send_signal(signal.SIGINT)
-            for r in records:
-                try:
-                    os.kill(r["pid"], signal.SIGINT)
-                except ProcessLookupError:
-                    pass
-                (runtime / f"test-sync-release-{r['pid']}").touch()
             rc = proc.wait(timeout=20)
             if rc != 0:
                 raise RuntimeError(f"Expected clean exit 0, got rc={rc}")
 
             mlog = master_log.read_text()
-            slog = slave1_log.read_text()
             for token in (
                 "idle wait strategy=sem_clockwait",
                 "master: metrics summary final=0",
                 "master: metrics summary final=1",
-                "seeds_archived=2",
-                "request=1",
-                "request=2",
+                "master: instance metrics sid=0",
                 "master: instance metrics sid=1",
-                "imported=1",
-                "rejected=1",
+                "tasks_served=",
+                "proc_ms=",
             ):
                 if token not in mlog:
                     raise RuntimeError(f"Missing expected token {token!r} in master.log")
-            if "DEBUG" not in mlog or "DEBUG" not in slog:
+            if "DEBUG" not in mlog:
                 raise RuntimeError("CMSS_LOG_LEVEL=debug did not enable DEBUG trace logs")
-            if "request=1" not in slog or "recv_import_ms=" not in slog or "e2e_ms=" not in slog:
-                raise RuntimeError("Missing request correlation or latency fields in slave1.log")
-            hwm_m = re.search(r"uplink_hwm=(\d+)\s+downlink_hwm_max=(\d+)", mlog)
-            if not hwm_m or int(hwm_m.group(1)) <= 0 or int(hwm_m.group(2)) <= 0:
-                raise RuntimeError("Expected positive queue high-water marks in master summary")
-            stats1 = read_stats(runtime / "fuzzer1/fuzzer_stats")
-            if int(stats1["paths_imported"]) != 1:
-                raise RuntimeError(f"Expected paths_imported=1, got {stats1['paths_imported']}")
-            result.update(exit_code=rc, status="PASS")
+            m = re.search(
+                r"master: metrics summary final=1.*?get_seed_rx=(\d+)\s+tasks_tx=(\d+)\s+pool=(\d+)\s+states=(\d+)\s+"
+                r"uplink_hwm=(\d+)\s+downlink_hwm_max=(\d+)\s+uplink_slot_hwm=(\d+)\s+downlink_slot_hwm=(\d+)",
+                mlog,
+            )
+            if not m:
+                raise RuntimeError("Final metrics summary missing centralized scheduler/slot HWM fields")
+            vals = [int(x) for x in m.groups()]
+            if any(v <= 0 for v in vals):
+                raise RuntimeError(f"Expected positive centralized summary metrics, got {vals}")
+            final_section = mlog.rsplit("master: metrics summary final=1", 1)[1]
+            for sid in (0, 1):
+                im = re.search(
+                    rf"master: instance metrics sid={sid}\s+alive=\d+\s+execs=(\d+)\s+tasks_served=(\d+)\s+submits=(\d+)",
+                    final_section,
+                )
+                if not im or int(im.group(2)) <= 0 or int(im.group(3)) < 0:
+                    raise RuntimeError(f"Missing or zero instance metrics for sid={sid} in final summary")
+            cvg_check = subprocess.run([str(args.binaries / "validate_cvgmap"), "-c", str(runtime / "cvg_map")],
+                                       cwd=runtime, capture_output=True, text=True, timeout=5)
+            if cvg_check.returncode != 0 or "covered_edges=" not in cvg_check.stdout:
+                raise RuntimeError(f"validate_cvgmap failed rc={cvg_check.returncode} out={cvg_check.stdout} err={cvg_check.stderr}")
+            result.update(exit_code=rc, summary_metrics=vals, status="PASS")
 
         elif mode == "idle-wait-and-stop-response":
             env = dict(os.environ, CMSS_SUMMARY_INTERVAL_MS="1000")

@@ -48,7 +48,7 @@ class Catalog:
 
     def scan(self, phase, pids=(), final=False):
         busy = writing_files(pids)
-        for path in sorted(self.runtime.glob("fuzzer*/replayable-queue/*")):
+        for path in sorted(self.runtime.glob("master/replayable-queue/*")):
             if not path.is_file() or path.name.startswith(".") or str(path) in busy:
                 continue
             relative = path.relative_to(self.runtime).as_posix()
@@ -63,6 +63,8 @@ class Catalog:
                 after = path.stat()
                 if stamp != (after.st_size, after.st_mtime_ns) or str(path) in writing_files(pids):
                     continue
+                if not data:
+                    raise ValueError("Empty structured seed")
                 parts = messages(data)
                 sha = hashlib.sha256(data).hexdigest()
                 when = time.monotonic()

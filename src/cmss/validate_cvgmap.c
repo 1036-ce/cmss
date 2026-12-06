@@ -1,133 +1,95 @@
 #include <getopt.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 #include "cmss_config.h"
 
-void get_slave_cvgmap(const char *fname, char cvgmap[CVG_MAP_SIZE]) {
-	FILE *fp = fopen(fname, "r");
-	fread(cvgmap, sizeof(char), CVG_MAP_SIZE, fp);
+static int read_cvgmap_exact(const char *fname, uint8_t cvgmap[CVG_MAP_SIZE]) {
+  struct stat st;
+  if (stat(fname, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != CVG_MAP_SIZE) {
+    fprintf(stderr, "validate_cvgmap: invalid or missing coverage map '%s'\n", fname);
+    return -1;
+  }
+  FILE *fp = fopen(fname, "rb");
+  if (!fp) {
+    perror(fname);
+    return -1;
+  }
+  size_t n = fread(cvgmap, 1, CVG_MAP_SIZE, fp);
+  fclose(fp);
+  if (n != CVG_MAP_SIZE) {
+    fprintf(stderr, "validate_cvgmap: short read on '%s' (%zu/%d)\n", fname, n, CVG_MAP_SIZE);
+    return -1;
+  }
+  return 0;
 }
 
-void get_master_cvgmap(const char *fname, char cvgmap[CVG_MAP_SIZE]) {
-	FILE *fp = fopen(fname, "r");
-	fread(cvgmap, sizeof(char), CVG_MAP_SIZE, fp);
+static int validate_global_cvgmap(const char *path) {
+  uint8_t cvgmap[CVG_MAP_SIZE];
+  if (read_cvgmap_exact(path, cvgmap) != 0) return 1;
+  unsigned covered_edges = 0;
+  unsigned covered_bits = 0;
+  for (int i = 0; i < CVG_MAP_SIZE; ++i) {
+    uint8_t hit = (uint8_t)(~cvgmap[i]);
+    if (hit) {
+      ++covered_edges;
+      covered_bits += (unsigned)__builtin_popcount((unsigned)hit);
+    }
+  }
+  printf("cvg_map=%s size=%d covered_edges=%u covered_bits=%u density=%.2f%%\n",
+         path, CVG_MAP_SIZE, covered_edges, covered_bits,
+         (100.0 * covered_edges) / (double)CVG_MAP_SIZE);
+  return 0;
 }
 
-void merge_cvgmap(char **cvgmaps, const int cnt, char result[CVG_MAP_SIZE]) {
-	for (int i = 0; i < CVG_MAP_SIZE; ++i) {
-		char val = 0xff;
-		for (int j = 0; j < cnt; ++j) {
-			val = val & cvgmaps[j][i];
-		}
-		result[i] = val;
-	}
-}
-
-void cvgmap_dump_readable(const char *input) {
-	char cvgmap[CVG_MAP_SIZE];
-	get_slave_cvgmap(input, cvgmap);
-
-	FILE *fp = fopen("tmp", "w");
-	for (int i = 0; i < CVG_MAP_SIZE; ++i) {
-		unsigned char val = cvgmap[i];
-		fprintf(fp, "%d: val: 0x%02X\n", i, val);
-	}
-}
-
-void cvgmap_dump(const char *input, const char* output) {
-	FILE *fp = fopen(output, "w");
-  fwrite(input, sizeof(char), CVG_MAP_SIZE, fp);
-}
-
-void diff_cvgmap(const char lhs[CVG_MAP_SIZE], const char rhs[CVG_MAP_SIZE],
-                 const char *output) {
-	FILE *fp = fopen(output, "w");
-	for (int i = 0; i < CVG_MAP_SIZE; ++i) {
-		unsigned char left  = lhs[i];
-		unsigned char right = rhs[i];
-
-		if (left != right) {
-			fprintf(fp, "%d: (left: 0x%02X, right: 0x%02X)\n", i, left, right);
-		}
-	}
-}
-
-void validate_cvgmap(int slave_cnt) {
-
-	char **slave_cvgmaps;
-	char master_cvgmap[CVG_MAP_SIZE];
-	char total_slave_cvgmap[CVG_MAP_SIZE];
-
-	slave_cvgmaps = (char **)malloc(slave_cnt * sizeof(char *));
-	for (int i = 0; i < slave_cnt; ++i) {
-		slave_cvgmaps[i] = (char *)malloc(CVG_MAP_SIZE * sizeof(char));
-	}
-
-	char buf[1024];
-	for (int i = 0; i < slave_cnt; ++i) {
-		sprintf(buf, "fuzzer%d/fuzz_bitmap", i);
-    printf("read bitmap from %s\n", buf);
-		get_slave_cvgmap(buf, slave_cvgmaps[i]);
-	}
-
-	get_master_cvgmap("cvg_map", master_cvgmap);
-
-	merge_cvgmap(slave_cvgmaps, slave_cnt, total_slave_cvgmap);
-
-	diff_cvgmap(total_slave_cvgmap, master_cvgmap, "cvg_map_diff");
-}
-
-void save_merge_cvgmap(int slave_cnt) {
-	char **slave_cvgmaps;
-	char master_cvgmap[CVG_MAP_SIZE];
-	char total_slave_cvgmap[CVG_MAP_SIZE];
-
-	slave_cvgmaps = (char **)malloc(slave_cnt * sizeof(char *));
-	for (int i = 0; i < slave_cnt; ++i) {
-		slave_cvgmaps[i] = (char *)malloc(CVG_MAP_SIZE * sizeof(char));
-	}
-
-	char buf[1024];
-	for (int i = 0; i < slave_cnt; ++i) {
-		sprintf(buf, "fuzzer%d/fuzz_bitmap", i);
-    printf("read bitmap from %s\n", buf);
-		get_slave_cvgmap(buf, slave_cvgmaps[i]);
-	}
-
-	get_master_cvgmap("cvg_map", master_cvgmap);
-
-	merge_cvgmap(slave_cvgmaps, slave_cnt, total_slave_cvgmap);
-
-  cvgmap_dump(total_slave_cvgmap, "total_cvgmap");
+static int cvgmap_dump_readable(const char *input) {
+  uint8_t cvgmap[CVG_MAP_SIZE];
+  if (read_cvgmap_exact(input, cvgmap) != 0) return 1;
+  FILE *fp = fopen("tmp", "w");
+  if (!fp) {
+    perror("tmp");
+    return 1;
+  }
+  for (int i = 0; i < CVG_MAP_SIZE; ++i) {
+    fprintf(fp, "%d: val: 0x%02X\n", i, cvgmap[i]);
+  }
+  fclose(fp);
+  return 0;
 }
 
 int main(int argc, char **argv) {
-	char opt;
+  int opt;
+  int do_validate = 0;
+  const char *map_path = "cvg_map";
+  const char *dump_path = NULL;
 
-	while ((opt = getopt(argc, argv, "+s:d:m:")) > 0) {
-		switch (opt) {
-		case 's': {
-			int slave_cnt = atoi(optarg);
-			validate_cvgmap(slave_cnt);
-			break;
-		}
-		case 'd': {
-			cvgmap_dump_readable(optarg);
-			break;
-		}
-		case 'm': {
-			int slave_cnt = atoi(optarg);
-			save_merge_cvgmap(slave_cnt);
-			break;
-		}
-		default: {
-			fprintf(stderr, "error arguments\n");
-			break;
-		}
-		}
-	}
-
-  printf("done\n");
-	return 0;
+  while ((opt = getopt(argc, argv, "+c:s:d:")) > 0) {
+    switch (opt) {
+      case 'c':
+        map_path = optarg;
+        do_validate = 1;
+        break;
+      case 's':
+        /* Legacy -s <count> flag now validates the single authoritative root cvg_map. */
+        do_validate = 1;
+        break;
+      case 'd':
+        dump_path = optarg;
+        break;
+      default:
+        fprintf(stderr, "Usage: validate_cvgmap [-c <cvg_map_path>] [-d <cvg_map_path>]\n");
+        return 2;
+    }
+  }
+  if (optind < argc) {
+    fprintf(stderr, "validate_cvgmap: unexpected argument '%s'\n", argv[optind]);
+    return 2;
+  }
+  if (!do_validate && !dump_path) do_validate = 1;
+  int rc = 0;
+  if (do_validate) rc |= validate_global_cvgmap(map_path);
+  if (dump_path) rc |= cvgmap_dump_readable(dump_path);
+  return rc ? 1 : 0;
 }

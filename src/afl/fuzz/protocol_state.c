@@ -140,6 +140,15 @@ void update_region_annotations(struct queue_entry* q)
 u8* choose_source_region(u32 *out_len) {
   u8 *out = NULL;
   *out_len = 0;
+  if (active_task_mode) {
+    if (!active_donors || !active_donors->region_count) return NULL;
+    u32 idx = UR(active_donors->region_count);
+    u32 len = active_donors->region_len[idx];
+    if (!len || !active_donors->region_data[idx]) return NULL;
+    out = (u8 *)ck_memdup(active_donors->region_data[idx], len);
+    *out_len = len;
+    return out;
+  }
   if (!queue || !queued_paths) return NULL;
   struct queue_entry *q = queue;
 

@@ -23,9 +23,13 @@ extern "C" {
 #define CMSS_BOOTSTRAP_READY    UINT32_C(1)
 #define CMSS_BOOTSTRAP_FAILED   UINT32_C(2)
 
-#define CMSS_MAX_SEED_REGIONS     UINT32_C(4096)
-#define CMSS_MAX_STATE_ENTRIES    UINT32_C(65536)
-#define CMSS_MAX_PIGGYBACK_STATES UINT32_C(64)
+#define CMSS_MAX_SEED_REGIONS       UINT32_C(4096)
+#define CMSS_MAX_STATE_ENTRIES      UINT32_C(65536)
+#define CMSS_MAX_PIGGYBACK_STATES   UINT32_C(64)
+#define CMSS_MAX_DONOR_REGIONS      UINT32_C(16)
+#define CMSS_MAX_SPLICE_DONORS      UINT32_C(6)
+#define CMSS_MAX_DONOR_REGION_BYTES UINT32_C(65536)
+#define CMSS_MAX_SPLICE_DONOR_BYTES UINT32_C(131072)
 
 typedef struct {
   int32_t start_byte;
@@ -33,6 +37,12 @@ typedef struct {
   uint32_t state_offset;
   uint32_t state_count;
 } cmss_wire_region_t;
+
+typedef struct {
+  uint32_t offset;
+  uint32_t len;
+  int32_t origin_sid;
+} cmss_donor_slice_t;
 
 typedef struct {
   uint32_t state_id;
@@ -91,6 +101,7 @@ typedef struct {
   uint32_t region_count;
   uint32_t donor_region_count;
   uint32_t splice_donor_count;
+  uint32_t donor_blob_bytes;
   uint32_t global_pool_size;
   uint32_t global_queue_cycle;
 } cmss_seed_task_hdr_t;
@@ -130,6 +141,31 @@ static inline bool cmss_seed_task_total_bytes(uint32_t seed_len,
   total += seed_bytes;
   if (total > SIZE_MAX - reg_bytes) return false;
   total += reg_bytes;
+  if (out_bytes) *out_bytes = total;
+  return true;
+}
+
+static inline bool cmss_seed_task_bundle_bytes(uint32_t seed_len,
+                                               uint32_t region_count,
+                                               uint32_t donor_region_count,
+                                               uint32_t splice_donor_count,
+                                               uint32_t donor_blob_bytes,
+                                               size_t *out_bytes) {
+  if (donor_region_count > CMSS_MAX_DONOR_REGIONS ||
+      splice_donor_count > CMSS_MAX_SPLICE_DONORS) {
+    return false;
+  }
+  size_t total = 0;
+  if (!cmss_seed_task_total_bytes(seed_len, region_count, &total)) return false;
+  size_t dr_bytes = (size_t)donor_region_count * sizeof(cmss_donor_slice_t);
+  size_t sp_bytes = (size_t)splice_donor_count * sizeof(cmss_donor_slice_t);
+  size_t blob_bytes = (size_t)donor_blob_bytes;
+  if (total > SIZE_MAX - dr_bytes) return false;
+  total += dr_bytes;
+  if (total > SIZE_MAX - sp_bytes) return false;
+  total += sp_bytes;
+  if (total > SIZE_MAX - blob_bytes) return false;
+  total += blob_bytes;
   if (out_bytes) *out_bytes = total;
   return true;
 }

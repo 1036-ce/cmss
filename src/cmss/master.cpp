@@ -659,6 +659,62 @@ static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &m
     return IPC_INVALID;
   }
 
+  /* Sample ephemeral donor bundle within remaining downlink slot capacity. */
+  std::vector<cmss_donor_slice_t> donor_regions;
+  std::vector<cmss_donor_slice_t> splice_donors;
+  std::vector<uint8_t> donor_blob;
+  size_t used_bytes = total_bytes;
+  size_t pool_n = sess.global_pool.size();
+
+  if (sess.region_level_mutation && pool_n > 1) {
+    for (uint32_t attempt = 0; attempt < CMSS_MAX_DONOR_REGIONS * 2u &&
+                               donor_regions.size() < CMSS_MAX_DONOR_REGIONS;
+         ++attempt) {
+      size_t other_idx = static_cast<size_t>(master_rng_next64(&sess.rng_state, pool_n));
+      if (other_idx == chosen_idx) other_idx = (other_idx + 1u) % pool_n;
+      const auto &other = sess.global_pool[other_idx];
+      if (other.regions.empty()) continue;
+      size_t ridx = static_cast<size_t>(master_rng_next64(&sess.rng_state, other.regions.size()));
+      const auto &reg = other.regions[ridx];
+      uint32_t rlen = static_cast<uint32_t>(reg.end_byte - reg.start_byte + 1);
+      if (!rlen || rlen > CMSS_MAX_DONOR_REGION_BYTES) continue;
+      size_t add_cost = sizeof(cmss_donor_slice_t) + static_cast<size_t>(rlen);
+      if (used_bytes > cap || add_cost > cap - used_bytes) continue;
+      cmss_donor_slice_t sl{};
+      sl.offset = static_cast<uint32_t>(donor_blob.size());
+      sl.len = rlen;
+      sl.origin_sid = other.origin_sid;
+      donor_regions.push_back(sl);
+      const uint8_t *rp = other.bytes.data() + reg.start_byte;
+      donor_blob.insert(donor_blob.end(), rp, rp + rlen);
+      used_bytes += add_cost;
+    }
+  }
+
+  if (pool_n > 1) {
+    uint32_t target_splices = static_cast<uint32_t>(std::min<size_t>(CMSS_MAX_SPLICE_DONORS, pool_n - 1u));
+    std::unordered_set<size_t> picked_splices;
+    for (uint32_t attempt = 0; attempt < target_splices * 3u &&
+                               splice_donors.size() < target_splices;
+         ++attempt) {
+      size_t other_idx = static_cast<size_t>(master_rng_next64(&sess.rng_state, pool_n));
+      if (other_idx == chosen_idx) other_idx = (other_idx + 1u) % pool_n;
+      if (!picked_splices.insert(other_idx).second) continue;
+      const auto &other = sess.global_pool[other_idx];
+      if (other.bytes.size() < 2u) continue;
+      uint32_t slen = static_cast<uint32_t>(std::min<size_t>(other.bytes.size(), CMSS_MAX_SPLICE_DONOR_BYTES));
+      size_t add_cost = sizeof(cmss_donor_slice_t) + static_cast<size_t>(slen);
+      if (used_bytes > cap || add_cost > cap - used_bytes) continue;
+      cmss_donor_slice_t sl{};
+      sl.offset = static_cast<uint32_t>(donor_blob.size());
+      sl.len = slen;
+      sl.origin_sid = other.origin_sid;
+      splice_donors.push_back(sl);
+      donor_blob.insert(donor_blob.end(), other.bytes.data(), other.bytes.data() + slen);
+      used_bytes += add_cost;
+    }
+  }
+
   cmss_seed_task_hdr_t hdr{};
   hdr.magic = CMSS_SEED_TASK_MAGIC;
   hdr.flags = (use_state_aware ? CMSS_TASK_FLAG_STATE_AWARE : 0u) |
@@ -673,8 +729,9 @@ static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &m
   hdr.exec_cksum = seed.exec_cksum;
   hdr.seed_len = static_cast<uint32_t>(seed.bytes.size());
   hdr.region_count = static_cast<uint32_t>(seed.regions.size());
-  hdr.donor_region_count = 0;
-  hdr.splice_donor_count = 0;
+  hdr.donor_region_count = static_cast<uint32_t>(donor_regions.size());
+  hdr.splice_donor_count = static_cast<uint32_t>(splice_donors.size());
+  hdr.donor_blob_bytes = static_cast<uint32_t>(donor_blob.size());
   hdr.global_pool_size = static_cast<uint32_t>(sess.global_pool.size());
   hdr.global_queue_cycle = sess.global_queue_cycle;
 
@@ -684,9 +741,24 @@ static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &m
   memcpy(slot + off, seed.bytes.data(), seed.bytes.size());
   off += seed.bytes.size();
   memcpy(slot + off, seed.regions.data(), seed.regions.size() * sizeof(cmss_wire_region_t));
+  off += seed.regions.size() * sizeof(cmss_wire_region_t);
+  if (!donor_regions.empty()) {
+    size_t dr_bytes = donor_regions.size() * sizeof(cmss_donor_slice_t);
+    memcpy(slot + off, donor_regions.data(), dr_bytes);
+    off += dr_bytes;
+  }
+  if (!splice_donors.empty()) {
+    size_t sp_bytes = splice_donors.size() * sizeof(cmss_donor_slice_t);
+    memcpy(slot + off, splice_donors.data(), sp_bytes);
+    off += sp_bytes;
+  }
+  if (!donor_blob.empty()) {
+    memcpy(slot + off, donor_blob.data(), donor_blob.size());
+    off += donor_blob.size();
+  }
   __atomic_thread_fence(__ATOMIC_RELEASE);
 
-  cmss_slot_ref_t ref{static_cast<uint32_t>(total_bytes), 0};
+  cmss_slot_ref_t ref{static_cast<uint32_t>(off), 0};
   sess.last_task_ref[msg.from] = ref;
   ++sess.seed_tasks_dispatched;
   return send_seed_task_msg(sess, msg.from, msg.request_id, ref);
@@ -942,6 +1014,7 @@ master_session::master_session(shared_data_t *s) : shared(s) {
   state_selection_algo = defaults.state_selection_algo;
   seed_selection_algo = defaults.seed_selection_algo;
   skip_deterministic = defaults.skip_deterministic;
+  region_level_mutation = defaults.region_level_mutation;
 }
 master_session::~master_session() { ipc_pending_clear(&pending); }
 ipc_status_t master_session::start() {

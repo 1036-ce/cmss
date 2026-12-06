@@ -2198,12 +2198,12 @@ havoc_stage:
 
 retry_splicing:
 
-  if (use_splicing && queue && splice_cycle++ < SPLICE_CYCLES &&
-      queued_paths > 1 && M2_len > 1) {
+  if (use_splicing && splice_cycle++ < SPLICE_CYCLES && M2_len > 1 &&
+      ((active_task_mode && active_donors && active_donors->splice_count > 0) ||
+       (!active_task_mode && queue && queued_paths > 1))) {
 
-    struct queue_entry* target;
-    u32 tid, split_at;
-    u8* new_buf;
+    u32 tid, split_at, target_len = 0;
+    u8* new_buf = NULL;
     s32 f_diff, l_diff;
 
     /* First of all, if we've modified in_buf for havoc, let's clean that
@@ -2215,44 +2215,56 @@ retry_splicing:
       len = M2_len;
     }
 
-    /* Pick a random queue entry and seek to it. Don't splice with yourself. */
+    if (active_task_mode) {
+      tid = UR(active_donors->splice_count);
+      splicing_with = tid;
+      target_len = active_donors->splice_len[tid];
+      if (target_len < 2 || !active_donors->splice_data[tid]) goto retry_splicing;
+      new_buf = ck_alloc_nozero(target_len);
+      memcpy(new_buf, active_donors->splice_data[tid], target_len);
+    } else {
+      struct queue_entry* target;
 
-    do {
-      tid = UR(queued_paths);
-    } while (tid == current_entry);
+      /* Pick a random queue entry and seek to it. Don't splice with yourself. */
 
-    splicing_with = tid;
-    target = queue;
+      do {
+        tid = UR(queued_paths);
+      } while (tid == current_entry);
 
-    while (tid >= 100) { target = target->next_100; tid -= 100; }
-    while (tid--) target = target->next;
+      splicing_with = tid;
+      target = queue;
 
-    /* Make sure that the target has a reasonable length. */
+      while (tid >= 100) { target = target->next_100; tid -= 100; }
+      while (tid--) target = target->next;
 
-    while (target && (target->len < 2 || target == queue_cur)) {
-      target = target->next;
-      splicing_with++;
+      /* Make sure that the target has a reasonable length. */
+
+      while (target && (target->len < 2 || target == queue_cur)) {
+        target = target->next;
+        splicing_with++;
+      }
+
+      if (!target) goto retry_splicing;
+
+      /* Read the testcase into a new buffer. */
+
+      fd = open(target->fname, O_RDONLY);
+
+      if (fd < 0) PFATAL("Unable to open '%s'", target->fname);
+
+      target_len = target->len;
+      new_buf = ck_alloc_nozero(target_len);
+
+      ck_read(fd, new_buf, target_len, target->fname);
+
+      close(fd);
     }
-
-    if (!target) goto retry_splicing;
-
-    /* Read the testcase into a new buffer. */
-
-    fd = open(target->fname, O_RDONLY);
-
-    if (fd < 0) PFATAL("Unable to open '%s'", target->fname);
-
-    new_buf = ck_alloc_nozero(target->len);
-
-    ck_read(fd, new_buf, target->len, target->fname);
-
-    close(fd);
 
     /* Find a suitable splicing location, somewhere between the first and
        the last differing byte. Bail out if the difference is just a single
        byte or so. */
 
-    locate_diffs(in_buf, new_buf, MIN(len, target->len), &f_diff, &l_diff);
+    locate_diffs(in_buf, new_buf, MIN(len, target_len), &f_diff, &l_diff);
 
     if (f_diff < 0 || l_diff < 2 || f_diff == l_diff) {
       ck_free(new_buf);
@@ -2265,7 +2277,7 @@ retry_splicing:
 
     /* Do the thing. */
 
-    len = target->len;
+    len = target_len;
     memcpy(new_buf, in_buf, split_at);
     in_buf = new_buf;
 

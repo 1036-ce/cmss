@@ -287,6 +287,9 @@ void cmss_seed_task_free(cmss_seed_task_t *task) {
   if (!task) return;
   free(task->bytes);
   free(task->regions);
+  free(task->donor_regions);
+  free(task->splice_donors);
+  free(task->donor_blob);
   memset(task, 0, sizeof(*task));
 }
 
@@ -351,8 +354,10 @@ ipc_status_t cmss_client_get_seed(cmss_client_t *c, const cmss_get_seed_req_t *r
       memcpy(&hdr, slot, sizeof(hdr));
       size_t expected_len = 0;
       if (hdr.magic != CMSS_SEED_TASK_MAGIC ||
-          !cmss_seed_task_total_bytes(hdr.seed_len, hdr.region_count, &expected_len) ||
-          expected_len > ref.payload_len ||
+          !cmss_seed_task_bundle_bytes(hdr.seed_len, hdr.region_count,
+                                       hdr.donor_region_count, hdr.splice_donor_count,
+                                       hdr.donor_blob_bytes, &expected_len) ||
+          expected_len != ref.payload_len ||
           hdr.m2_start_region_id >= hdr.region_count ||
           hdr.m2_region_count == 0 ||
           hdr.m2_region_count > hdr.region_count - hdr.m2_start_region_id) {
@@ -360,24 +365,71 @@ ipc_status_t cmss_client_get_seed(cmss_client_t *c, const cmss_get_seed_req_t *r
       }
       uint8_t *bytes = (uint8_t *)malloc(hdr.seed_len);
       cmss_wire_region_t *regs = (cmss_wire_region_t *)malloc((size_t)hdr.region_count * sizeof(*regs));
-      if (!bytes || !regs) {
-        free(bytes);
-        free(regs);
+      cmss_donor_slice_t *dr = hdr.donor_region_count
+                                   ? (cmss_donor_slice_t *)malloc((size_t)hdr.donor_region_count * sizeof(*dr))
+                                   : NULL;
+      cmss_donor_slice_t *sp = hdr.splice_donor_count
+                                   ? (cmss_donor_slice_t *)malloc((size_t)hdr.splice_donor_count * sizeof(*sp))
+                                   : NULL;
+      uint8_t *blob = hdr.donor_blob_bytes ? (uint8_t *)malloc(hdr.donor_blob_bytes) : NULL;
+      if (!bytes || !regs ||
+          (hdr.donor_region_count && !dr) ||
+          (hdr.splice_donor_count && !sp) ||
+          (hdr.donor_blob_bytes && !blob)) {
+        free(bytes); free(regs); free(dr); free(sp); free(blob);
         return fail(c, IPC_ERROR);
       }
-      memcpy(bytes, slot + sizeof(hdr), hdr.seed_len);
-      memcpy(regs, slot + sizeof(hdr) + hdr.seed_len, (size_t)hdr.region_count * sizeof(*regs));
-      for (uint32_t i = 0; i < hdr.region_count; ++i) {
+      size_t off = sizeof(hdr);
+      memcpy(bytes, slot + off, hdr.seed_len);
+      off += hdr.seed_len;
+      size_t reg_bytes = (size_t)hdr.region_count * sizeof(*regs);
+      memcpy(regs, slot + off, reg_bytes);
+      off += reg_bytes;
+      if (hdr.donor_region_count) {
+        size_t dr_bytes = (size_t)hdr.donor_region_count * sizeof(*dr);
+        memcpy(dr, slot + off, dr_bytes);
+        off += dr_bytes;
+      }
+      if (hdr.splice_donor_count) {
+        size_t sp_bytes = (size_t)hdr.splice_donor_count * sizeof(*sp);
+        memcpy(sp, slot + off, sp_bytes);
+        off += sp_bytes;
+      }
+      if (hdr.donor_blob_bytes) {
+        memcpy(blob, slot + off, hdr.donor_blob_bytes);
+        off += hdr.donor_blob_bytes;
+      }
+      bool valid = true;
+      for (uint32_t i = 0; i < hdr.region_count && valid; ++i) {
         if (regs[i].start_byte < 0 || regs[i].end_byte < regs[i].start_byte ||
             (uint32_t)regs[i].end_byte >= hdr.seed_len) {
-          free(bytes);
-          free(regs);
-          return fail(c, IPC_INVALID);
+          valid = false;
         }
+      }
+      for (uint32_t i = 0; i < hdr.donor_region_count && valid; ++i) {
+        if (dr[i].len == 0 || dr[i].len > CMSS_MAX_DONOR_REGION_BYTES ||
+            dr[i].offset > hdr.donor_blob_bytes ||
+            dr[i].len > hdr.donor_blob_bytes - dr[i].offset) {
+          valid = false;
+        }
+      }
+      for (uint32_t i = 0; i < hdr.splice_donor_count && valid; ++i) {
+        if (sp[i].len < 2 || sp[i].len > CMSS_MAX_SPLICE_DONOR_BYTES ||
+            sp[i].offset > hdr.donor_blob_bytes ||
+            sp[i].len > hdr.donor_blob_bytes - sp[i].offset) {
+          valid = false;
+        }
+      }
+      if (!valid) {
+        free(bytes); free(regs); free(dr); free(sp); free(blob);
+        return fail(c, IPC_INVALID);
       }
       task_out->hdr = hdr;
       task_out->bytes = bytes;
       task_out->regions = regs;
+      task_out->donor_regions = dr;
+      task_out->splice_donors = sp;
+      task_out->donor_blob = blob;
       return IPC_OK;
     }
     if (status != IPC_EMPTY) return status;

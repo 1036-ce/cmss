@@ -36,6 +36,9 @@ typedef struct {
   cmss_seed_task_hdr_t hdr;
   uint8_t *bytes;
   cmss_wire_region_t *regions;
+  cmss_donor_slice_t *donor_regions;
+  cmss_donor_slice_t *splice_donors;
+  uint8_t *donor_blob;
 } cmss_seed_task_t;
 ipc_status_t cmss_client_connect(cmss_client_t *);
 bool cmss_client_register_endpoint(cmss_client_t *, uint8_t protocol, const char *host,

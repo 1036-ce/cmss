@@ -16,6 +16,98 @@
 
 #include "fuzz/internal.h"
 #ifndef AFL_LIB
+static void free_active_donors(cmss_active_donors_t *d) {
+  if (!d) return;
+  for (u32 i = 0; i < d->region_count; ++i) ck_free(d->region_data[i]);
+  for (u32 i = 0; i < d->splice_count; ++i) ck_free(d->splice_data[i]);
+  ck_free(d->region_data);
+  ck_free(d->region_len);
+  ck_free(d->splice_data);
+  ck_free(d->splice_len);
+  memset(d, 0, sizeof(*d));
+}
+
+static bool adapt_single_donor(const uint8_t *raw, uint32_t raw_len, int32_t origin_sid,
+                               bool all_same_ep, const char *proto, bool multi_region,
+                               u8 **bytes_out, u32 *len_out) {
+  if (!raw || !raw_len || raw_len > MAX_FILE) return false;
+  if (all_same_ep || (cmss_adapter_mode != CMSS_ADAPTER_LIVE555_RTSP && origin_sid == client.sid)) {
+    *bytes_out = ck_memdup((void *)raw, raw_len);
+    *len_out = raw_len;
+    return true;
+  }
+  region_t *regs = NULL;
+  u32 reg_cnt = 0;
+  bool regs_allocated = false;
+  if (multi_region && extract_requests) {
+    regs = (*extract_requests)((unsigned char *)raw, raw_len, &reg_cnt);
+    if (regs && reg_cnt > 0) regs_allocated = true;
+    else if (regs) { ck_free(regs); regs = NULL; }
+  }
+  region_t single_reg;
+  memset(&single_reg, 0, sizeof(single_reg));
+  single_reg.start_byte = 0;
+  single_reg.end_byte = (int)(raw_len - 1);
+  if (!regs || !reg_cnt) {
+    regs = &single_reg;
+    reg_cnt = 1;
+  }
+  cmss_adapted_seed_t adapted;
+  memset(&adapted, 0, sizeof(adapted));
+  bool ok = cmss_adapt_seed_for_import(client.shada, client.sid, net_protocol,
+                                       (const char *)net_ip, (uint16_t)net_port,
+                                       raw, raw_len, regs, reg_cnt,
+                                       cmss_adapter_mode, proto, &adapted, NULL, 0);
+  if (regs_allocated) ck_free(regs);
+  if (!ok || !adapted.bytes || !adapted.len) {
+    cmss_adapted_seed_free(&adapted);
+    return false;
+  }
+  *bytes_out = adapted.bytes;
+  *len_out = adapted.len;
+  adapted.bytes = NULL;
+  cmss_adapted_seed_free(&adapted);
+  return true;
+}
+
+static void build_active_donors(const cmss_seed_task_t *task, bool all_same_ep,
+                                const char *proto, cmss_active_donors_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (!task || !task->donor_blob) return;
+  if (task->hdr.donor_region_count) {
+    out->region_data = ck_alloc(task->hdr.donor_region_count * sizeof(u8 *));
+    out->region_len = ck_alloc(task->hdr.donor_region_count * sizeof(u32));
+    for (u32 i = 0; i < task->hdr.donor_region_count; ++i) {
+      const cmss_donor_slice_t *sl = &task->donor_regions[i];
+      u8 *b = NULL;
+      u32 l = 0;
+      if (adapt_single_donor(task->donor_blob + sl->offset, sl->len, sl->origin_sid,
+                             all_same_ep, proto, false, &b, &l)) {
+        out->region_data[out->region_count] = b;
+        out->region_len[out->region_count] = l;
+        out->region_count++;
+      }
+    }
+  }
+  if (task->hdr.splice_donor_count) {
+    out->splice_data = ck_alloc(task->hdr.splice_donor_count * sizeof(u8 *));
+    out->splice_len = ck_alloc(task->hdr.splice_donor_count * sizeof(u32));
+    for (u32 i = 0; i < task->hdr.splice_donor_count; ++i) {
+      const cmss_donor_slice_t *sl = &task->splice_donors[i];
+      u8 *b = NULL;
+      u32 l = 0;
+      if (adapt_single_donor(task->donor_blob + sl->offset, sl->len, sl->origin_sid,
+                             all_same_ep, proto, true, &b, &l) && l >= 2) {
+        out->splice_data[out->splice_count] = b;
+        out->splice_len[out->splice_count] = l;
+        out->splice_count++;
+      } else if (b) {
+        ck_free(b);
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
 
   u64 prev_queued = 0;
@@ -181,9 +273,13 @@ int main(int argc, char** argv) {
       }
       cmss_adapted_seed_t adapted;
       memset(&adapted, 0, sizeof(adapted));
+      bool all_same_ep =
+          shared_data_all_same_endpoint(client.shada, net_protocol, (const char *)net_ip, (uint16_t)net_port);
       bool same_endpoint_passthrough =
-          shared_data_all_same_endpoint(client.shada, net_protocol, (const char *)net_ip, (uint16_t)net_port) ||
+          all_same_ep ||
           (cmss_adapter_mode != CMSS_ADAPTER_LIVE555_RTSP && task.hdr.origin_sid == client.sid);
+      const char *proto = protocol_name ? (const char *)protocol_name
+                                        : (extract_requests == &extract_requests_rtsp ? "RTSP" : NULL);
       bool ok = false;
       char reject_reason[256] = {0};
       if (same_endpoint_passthrough) {
@@ -196,8 +292,6 @@ int main(int argc, char** argv) {
         raw_regs = NULL;
         ok = true;
       } else {
-        const char *proto = protocol_name ? (const char *)protocol_name
-                                          : (extract_requests == &extract_requests_rtsp ? "RTSP" : NULL);
         ok = cmss_adapt_seed_for_import(client.shada, client.sid, net_protocol,
                                         (const char *)net_ip, (uint16_t)net_port,
                                         task.bytes, task.hdr.seed_len,
@@ -238,11 +332,16 @@ int main(int argc, char** argv) {
       bool granted_det = (task.hdr.flags & CMSS_TASK_FLAG_RUN_DET) != 0;
       ephemeral.passed_det = granted_det ? 0 : 1;
 
+      cmss_active_donors_t donors;
+      build_active_donors(&task, all_same_ep, proto, &donors);
+      if (queue_cycle > 1) use_splicing = 1;
+
       active_task_bytes = adapted.bytes;
       active_task_len = adapted.len;
       active_task_m2_start = task.hdr.m2_start_region_id;
       active_task_m2_count = task.hdr.m2_region_count;
       active_task_perf_score = task.hdr.perf_score;
+      active_donors = &donors;
       active_task_mode = 1;
       queue_cur = &ephemeral;
       cmss_reset_local_state_fuzzs();
@@ -253,9 +352,11 @@ int main(int argc, char** argv) {
       (void)skipped_fuzz;
 
       queue_cur = NULL;
+      active_donors = NULL;
       active_task_bytes = NULL;
       active_task_len = 0;
       active_task_mode = 0;
+      free_active_donors(&donors);
       cmss_adapted_seed_free(&adapted);
 
       memset(&next_req, 0, sizeof(next_req));

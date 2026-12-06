@@ -763,6 +763,153 @@ static void favor_scheduler() {
   CHECK(!munmap(s, total));
   puts("PASS: FAVOR top_rated/cull_queue, 5-cycle->weighted scoring, piggybacked state_fuzzs/REPORT_STATS, det guard, perf_score");
 }
+
+static void donor_bundle() {
+  size_t total = shared_data_total_size(2);
+  auto *s = (shared_data_t *)mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(s != MAP_FAILED);
+  shared_data_init_sized(2, s, total);
+  master_session master(s);
+  configure(master);
+  auto c0 = local(s, 0), c1 = local(s, 1);
+
+  auto ingest = [&](cmss_client_t &cli, bool boot, const std::string &r0, const std::string &r1) {
+    std::string raw = r0 + r1;
+    cmss_wire_region_t regs[2] = {
+        {0, (int32_t)r0.size() - 1, 0, 2},
+        {(int32_t)r0.size(), (int32_t)raw.size() - 1, 2, 3},
+    };
+    uint32_t sts[5] = {0, 200, 0, 200, 300};
+    cmss_seed_payload_hdr_t hdr{};
+    hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
+    hdr.flags = boot ? CMSS_SEED_FLAG_INITIAL : CMSS_SEED_FLAG_NEW_COV;
+    hdr.seed_len = (uint32_t)raw.size();
+    hdr.region_count = 2;
+    hdr.total_state_entries = 5;
+    hdr.unique_state_count = 3;
+    hdr.bitmap_size = 50;
+    hdr.exec_cksum = 0x1234u;
+    hdr.depth = 1;
+    hdr.exec_us = 200;
+    hdr.trace_mini[0] = 1;
+    if (boot) CHECK(cmss_client_send_bootstrap_seed(&cli, &hdr, (const uint8_t *)raw.data(), regs, sts) == IPC_OK);
+    else CHECK(cmss_client_submit_seed(&cli, &hdr, (const uint8_t *)raw.data(), regs, sts) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    mss_message_t unused{};
+    CHECK(cmss_client_try_fetch(&cli, &unused) == IPC_EMPTY && cli.pending.bytes == 0);
+  };
+
+  auto fetch_via_client = [&](cmss_client_t &cli, cmss_seed_task_t *out) {
+    volatile uint8_t stop_flag = 0;
+    std::atomic<bool> stop_master{false};
+    std::thread mthr([&]() {
+      while (!stop_master.load(std::memory_order_acquire)) {
+        master.service();
+        usleep(200);
+      }
+    });
+    cmss_get_seed_req_t req{};
+    ipc_status_t st = cmss_client_get_seed(&cli, &req, out, &stop_flag);
+    stop_master.store(true, std::memory_order_release);
+    mthr.join();
+    return st;
+  };
+
+  /* 1) Single-seed pool returns empty donor sets. */
+  ingest(c0, true, "OPTIONS a\r\n\r\n", "DESCRIBE a\r\n\r\n");
+  CHECK(cmss_client_send_bootstrap_done(&c0, 1, 1, 3) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  mss_message_t unused{};
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+
+  cmss_seed_task_t t1{};
+  CHECK(fetch_via_client(c0, &t1) == IPC_OK);
+  CHECK(t1.hdr.donor_region_count == 0 && t1.hdr.splice_donor_count == 0 && t1.hdr.donor_blob_bytes == 0);
+  cmss_seed_task_free(&t1);
+
+  /* 2) Multi-seed pool with region_level_mutation = 0 sends splice donors only. */
+  ingest(c1, false, "SETUP peer_b\r\n\r\n", "PLAY peer_b\r\n\r\n");
+  ingest(c1, false, "TEARDOWN peer_c\r\n\r\n", "PAUSE peer_c\r\n\r\n");
+  master.region_level_mutation = 0;
+  cmss_seed_task_t t2{};
+  CHECK(fetch_via_client(c0, &t2) == IPC_OK);
+  CHECK(t2.hdr.donor_region_count == 0 && t2.hdr.splice_donor_count == 2 && t2.donor_blob != nullptr);
+  cmss_seed_task_free(&t2);
+
+  /* 3) Multi-seed pool with region_level_mutation = 1 sends both region & splice donors. */
+  master.region_level_mutation = 1;
+  cmss_seed_task_t t3{};
+  CHECK(fetch_via_client(c0, &t3) == IPC_OK);
+  CHECK(t3.hdr.donor_region_count > 0 && t3.hdr.donor_region_count <= CMSS_MAX_DONOR_REGIONS);
+  CHECK(t3.hdr.splice_donor_count == 2);
+  CHECK(t3.donor_regions && t3.splice_donors && t3.donor_blob);
+  for (uint32_t i = 0; i < t3.hdr.donor_region_count; ++i) {
+    CHECK(t3.donor_regions[i].len > 0);
+    CHECK(t3.donor_regions[i].offset + t3.donor_regions[i].len <= t3.hdr.donor_blob_bytes);
+  }
+  cmss_seed_task_free(&t3);
+  CHECK(t3.donor_regions == nullptr && t3.splice_donors == nullptr && t3.donor_blob == nullptr);
+
+  /* 4) Corrupted donor slice offset is rejected by cmss_client_get_seed(). */
+  {
+    volatile uint8_t stop_flag = 0;
+    uint64_t next_id = c1.next_get_seed_request + 1;
+    uint8_t *dslot = shared_data_downlink_slot(s, 1, nullptr);
+    cmss_seed_task_hdr_t bad{};
+    bad.magic = CMSS_SEED_TASK_MAGIC;
+    bad.seed_len = 4;
+    bad.region_count = 1;
+    bad.m2_start_region_id = 0;
+    bad.m2_region_count = 1;
+    bad.donor_region_count = 1;
+    bad.splice_donor_count = 0;
+    bad.donor_blob_bytes = 4;
+    cmss_wire_region_t reg = {0, 3, 0, 0};
+    cmss_donor_slice_t bad_sl = {10, 4, 0}; /* OOB offset > donor_blob_bytes */
+    size_t off = 0;
+    memcpy(dslot + off, &bad, sizeof(bad)); off += sizeof(bad);
+    memcpy(dslot + off, "abcd", 4); off += 4;
+    memcpy(dslot + off, &reg, sizeof(reg)); off += sizeof(reg);
+    memcpy(dslot + off, &bad_sl, sizeof(bad_sl)); off += sizeof(bad_sl);
+    memcpy(dslot + off, "wxyz", 4); off += 4;
+    cmss_slot_ref_t bad_ref{(uint32_t)off, 0};
+    mss_message_t bad_task{};
+    bad_task.cmd = SEED_TASK; bad_task.from = -1; bad_task.to = 1;
+    bad_task.request_id = next_id; bad_task.origin_sid = -1;
+    bad_task.len = sizeof(bad_ref); memcpy(bad_task.data, &bad_ref, sizeof(bad_ref));
+    CHECK(master_send_one(1, s, &bad_task, message_real_length(&bad_task)) == IPC_OK);
+    cmss_get_seed_req_t req{};
+    cmss_seed_task_t task{};
+    CHECK(cmss_client_get_seed(&c1, &req, &task, &stop_flag) == IPC_INVALID);
+    cmss_seed_task_free(&task);
+
+    /* Oversized donor region (> CMSS_MAX_DONOR_REGION_BYTES) is also rejected. */
+    c1.failed = 0; __atomic_store_n(&s->ipc_failed, 0, __ATOMIC_RELEASE);
+    ipc_pending_clear(&c1.pending);
+    uint32_t over_len = CMSS_MAX_DONOR_REGION_BYTES + 1u;
+    next_id = c1.next_get_seed_request + 1;
+    bad.donor_blob_bytes = over_len;
+    cmss_donor_slice_t over_sl = {0, over_len, 0};
+    off = 0;
+    memcpy(dslot + off, &bad, sizeof(bad)); off += sizeof(bad);
+    memcpy(dslot + off, "abcd", 4); off += 4;
+    memcpy(dslot + off, &reg, sizeof(reg)); off += sizeof(reg);
+    memcpy(dslot + off, &over_sl, sizeof(over_sl)); off += sizeof(over_sl);
+    memset(dslot + off, 'x', over_len); off += over_len;
+    bad_ref.payload_len = (uint32_t)off;
+    bad_task.request_id = next_id;
+    memcpy(bad_task.data, &bad_ref, sizeof(bad_ref));
+    CHECK(master_send_one(1, s, &bad_task, message_real_length(&bad_task)) == IPC_OK);
+    CHECK(cmss_client_get_seed(&c1, &req, &task, &stop_flag) == IPC_INVALID);
+    cmss_seed_task_free(&task);
+  }
+
+  ipc_pending_clear(&c0.pending);
+  ipc_pending_clear(&c1.pending);
+  shared_data_dtor(2, s);
+  CHECK(!munmap(s, total));
+  puts("PASS: ephemeral donor bundle empty/region/splice sampling, client deserialization, and OOB rejection");
+}
 int main(int argc,char **argv) {
   CHECK(argc==3);alarm(15);std::string path=std::string(argv[2])+"/ipc-session-XXXXXX";
   CHECK(mkdtemp(path.data()));CHECK(!chdir(path.c_str()));CHECK(!mkdir("master",0700));
@@ -776,6 +923,7 @@ int main(int argc,char **argv) {
   else if(!strcmp(argv[1],"bootstrap"))bootstrap();
   else if(!strcmp(argv[1],"centralized-loop"))centralized_loop();
   else if(!strcmp(argv[1],"favor-scheduler"))favor_scheduler();
+  else if(!strcmp(argv[1],"donor-bundle"))donor_bundle();
   else { CHECK(!strcmp(argv[1],"limits"));limits(s); }
   shared_data_dtor(3,s);CHECK(!munmap(s,sizeof(*s)));return 0;
 }

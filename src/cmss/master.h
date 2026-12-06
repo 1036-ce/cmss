@@ -109,6 +109,7 @@ struct master_session {
   int state_selection_algo = 3; /* 1=RANDOM, 2=ROUND_ROBIN, 3=FAVOR */
   int seed_selection_algo = 3;  /* 1=RANDOM, 2=ROUND_ROBIN, 3=FAVOR */
   int skip_deterministic = 1;
+  int region_level_mutation = 1;
   uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
   size_t rr_state_cursor = 0;
   size_t non_state_cursor = 0;

@@ -187,6 +187,15 @@ extern u64 total_bitmap_entries;
 extern s32 cpu_core_count;
 extern s32 cpu_aff;
 extern struct queue_entry * queue;
+typedef struct {
+  u8 **region_data;
+  u32 *region_len;
+  u32 region_count;
+  u8 **splice_data;
+  u32 *splice_len;
+  u32 splice_count;
+} cmss_active_donors_t;
+
 extern struct queue_entry * queue_cur;
 extern u8 active_task_mode;
 extern const u8 *active_task_bytes;
@@ -194,6 +203,7 @@ extern u32 active_task_len;
 extern u32 active_task_m2_start;
 extern u32 active_task_m2_count;
 extern u32 active_task_perf_score;
+extern cmss_active_donors_t *active_donors;
 extern struct queue_entry * queue_top;
 extern struct queue_entry * q_prev100;
 extern struct queue_entry * top_rated[65536];

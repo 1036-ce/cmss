@@ -35,6 +35,7 @@ u32 active_task_len = 0;
 u32 active_task_m2_start = 0;
 u32 active_task_m2_count = 0;
 u32 active_task_perf_score = 100;
+cmss_active_donors_t *active_donors = NULL;
 
 u32 exec_tmout = EXEC_TIMEOUT; /* Configurable exec timeout (ms)   */
 u32 hang_tmout = EXEC_TIMEOUT; /* Timeout used for hang det (ms)   */

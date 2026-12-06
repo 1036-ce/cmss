@@ -169,9 +169,45 @@ u8* choose_source_region(u32 *out_len) {
   return out;
 }
 
+/* Local per-round accumulator for state_fuzzs piggybacking in centralized mode. */
+static cmss_state_fuzz_delta_t local_state_fuzzs[CMSS_MAX_PIGGYBACK_STATES];
+static u32 local_state_fuzzs_count = 0;
+
+void cmss_reset_local_state_fuzzs(void) {
+  local_state_fuzzs_count = 0;
+}
+
+void cmss_export_local_state_fuzzs(cmss_get_seed_req_t *req) {
+  if (!req) return;
+  u32 n = local_state_fuzzs_count;
+  if (n > CMSS_MAX_PIGGYBACK_STATES) n = CMSS_MAX_PIGGYBACK_STATES;
+  req->state_delta_count = n;
+  if (n) {
+    memcpy(req->state_deltas, local_state_fuzzs, n * sizeof(cmss_state_fuzz_delta_t));
+  }
+  local_state_fuzzs_count = 0;
+}
+
+static void record_local_state_fuzz(u32 state_id) {
+  for (u32 i = 0; i < local_state_fuzzs_count; ++i) {
+    if (local_state_fuzzs[i].state_id == state_id) {
+      if (local_state_fuzzs[i].fuzzs_delta < UINT32_MAX) {
+        local_state_fuzzs[i].fuzzs_delta++;
+      }
+      return;
+    }
+  }
+  if (local_state_fuzzs_count < CMSS_MAX_PIGGYBACK_STATES) {
+    local_state_fuzzs[local_state_fuzzs_count].state_id = state_id;
+    local_state_fuzzs[local_state_fuzzs_count].fuzzs_delta = 1;
+    local_state_fuzzs_count++;
+  }
+}
+
 /* Update #fuzzs visiting a specific state */
 void update_fuzzs() {
-  unsigned int state_count, i, discard;
+  if (!response_buf || !response_buf_size) return;
+  unsigned int state_count = 0, i, discard;
   unsigned int *state_sequence = (*extract_response_codes)(response_buf, response_buf_size, &state_count);
 
   //A hash set is used so that the #paths is not updated more than once for one specific state
@@ -186,9 +222,13 @@ void update_fuzzs() {
       continue;
     } else {
       kh_put(hs32, khs_state_ids, state_id, &discard);
-      k = kh_get(hms, khms_states, state_id);
-      if (k != kh_end(khms_states)) {
-        kh_val(khms_states, k)->fuzzs++;
+      if (active_task_mode) {
+        record_local_state_fuzz(state_id);
+      } else {
+        k = kh_get(hms, khms_states, state_id);
+        if (k != kh_end(khms_states)) {
+          kh_val(khms_states, k)->fuzzs++;
+        }
       }
     }
   }

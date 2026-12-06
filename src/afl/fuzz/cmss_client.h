@@ -61,6 +61,7 @@ ipc_status_t cmss_client_submit_seed(cmss_client_t *, const cmss_seed_payload_hd
 ipc_status_t cmss_client_wait_submit_ack(cmss_client_t *, volatile uint8_t *stop_flag);
 ipc_status_t cmss_client_get_seed(cmss_client_t *, const cmss_get_seed_req_t *req,
                                   cmss_seed_task_t *task_out, volatile uint8_t *stop_flag);
+ipc_status_t cmss_client_report_stats(cmss_client_t *, const cmss_get_seed_req_t *req);
 void cmss_seed_task_free(cmss_seed_task_t *task);
 void cmss_client_record_exec(cmss_client_t *, uint64_t total_execs);
 void cmss_client_record_discovery(cmss_client_t *, uint64_t count);

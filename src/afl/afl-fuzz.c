@@ -149,10 +149,13 @@ int main(int argc, char** argv) {
 
   /* Woop woop woop */
 
+  cmss_get_seed_req_t next_req;
+  memset(&next_req, 0, sizeof(next_req));
+  uint64_t local_stats_seq = 0;
+  bool has_unflushed_stats = false;
+
   if (centralized) {
     log_info("slave %d into fuzzing loop...", client.sid);
-    cmss_get_seed_req_t next_req;
-    memset(&next_req, 0, sizeof(next_req));
     u32 consecutive_rejects = 0;
     while (!stop_soon) {
       cmss_seed_task_t task;
@@ -161,6 +164,8 @@ int main(int argc, char** argv) {
         stop_soon = 1;
         break;
       }
+      memset(&next_req, 0, sizeof(next_req));
+      has_unflushed_stats = false;
 
       queued_paths = task.hdr.global_pool_size;
       queue_cycle = task.hdr.global_queue_cycle;
@@ -206,9 +211,11 @@ int main(int argc, char** argv) {
         log_warn("slave %d: reject seed_task seed_id=%u origin_sid=%d: %s",
                  client.sid, task.hdr.seed_id, task.hdr.origin_sid,
                  reject_reason[0] ? reject_reason : "unmigratable seed");
+        memset(&next_req, 0, sizeof(next_req));
         next_req.prev_seed_id = task.hdr.seed_id;
         next_req.prev_target_state_id = task.hdr.target_state_id;
         next_req.prev_completed = 0;
+        next_req.prev_has_seed = 0;
         cmss_seed_task_free(&task);
         if (++consecutive_rejects > 0) usleep(1000);
         continue;
@@ -228,7 +235,8 @@ int main(int argc, char** argv) {
       ephemeral.exec_cksum = task.hdr.exec_cksum;
       ephemeral.regions = adapted.regions;
       ephemeral.region_count = adapted.region_count;
-      ephemeral.passed_det = (task.hdr.flags & CMSS_TASK_FLAG_RUN_DET) ? 0 : 1;
+      bool granted_det = (task.hdr.flags & CMSS_TASK_FLAG_RUN_DET) != 0;
+      ephemeral.passed_det = granted_det ? 0 : 1;
 
       active_task_bytes = adapted.bytes;
       active_task_len = adapted.len;
@@ -237,6 +245,7 @@ int main(int argc, char** argv) {
       active_task_perf_score = task.hdr.perf_score;
       active_task_mode = 1;
       queue_cur = &ephemeral;
+      cmss_reset_local_state_fuzzs();
 
       log_info("fuzz_one start");
       u8 skipped_fuzz = fuzz_one(use_argv);
@@ -249,9 +258,15 @@ int main(int argc, char** argv) {
       active_task_mode = 0;
       cmss_adapted_seed_free(&adapted);
 
+      memset(&next_req, 0, sizeof(next_req));
+      next_req.stats_seq = ++local_stats_seq;
       next_req.prev_seed_id = task.hdr.seed_id;
       next_req.prev_target_state_id = task.hdr.target_state_id;
       next_req.prev_completed = !stop_soon;
+      next_req.prev_has_seed = 1;
+      next_req.prev_det_completed = (!stop_soon && granted_det && ephemeral.passed_det) ? 1 : 0;
+      cmss_export_local_state_fuzzs(&next_req);
+      has_unflushed_stats = true;
       cmss_seed_task_free(&task);
 
       if (!stop_soon && exit_1) stop_soon = 2;
@@ -392,6 +407,10 @@ stop_fuzzing:
 
   /* A normal stop during calibration needs the same final snapshot and
      publication as a stop from either fuzzing loop. */
+  if (centralized && has_unflushed_stats && !client.failed && !shared_data_failed(client.shada)) {
+    cmss_client_report_stats(&client, &next_req);
+    has_unflushed_stats = false;
+  }
   cmss_client_finish(&client);
   cmss_client_finalize_coverage(&client);
   write_stats_file(0, 0, 0);

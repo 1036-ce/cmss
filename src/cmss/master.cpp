@@ -2,6 +2,7 @@
 #include <openssl/sha.h>
 #include <filesystem>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
@@ -247,14 +248,23 @@ static bool write_ipsm_dot(const std::set<uint32_t> &states,
   return true;
 }
 
-static uint32_t master_rng_next(uint64_t *state, uint32_t limit) {
+static uint64_t master_rng_next64(uint64_t *state, uint64_t limit) {
   if (limit <= 1) return 0;
   uint64_t x = *state ? *state : 0x9e3779b97f4a7c15ULL;
   x ^= x >> 12;
   x ^= x << 25;
   x ^= x >> 27;
   *state = x;
-  return static_cast<uint32_t>((x * 2685821657736338717ULL) % limit);
+  return (x * 2685821657736338717ULL) % limit;
+}
+
+static uint32_t master_rng_next(uint64_t *state, uint32_t limit) {
+  return static_cast<uint32_t>(master_rng_next64(state, limit));
+}
+
+static uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
+  if (!a || !b) return 0;
+  return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
 }
 
 static bool compute_m2_for_seed(const cmss_global_seed_t &seed, bool state_aware,
@@ -360,11 +370,208 @@ static ipc_status_t send_seed_task_msg(master_session &sess, int sid, uint64_t r
   return st;
 }
 
+static bool is_seed_fuzzed_for_state(const master_session &sess, uint32_t state_id, uint32_t seed_id) {
+  auto it = sess.was_fuzzed_map.find(state_id);
+  return it != sess.was_fuzzed_map.end() && it->second.count(seed_id) != 0;
+}
+
+static void update_bitmap_score(master_session &sess, size_t pool_idx) {
+  const auto &entry = sess.global_pool[pool_idx];
+  if (entry.trace_mini.size() != (CVG_MAP_SIZE >> 3)) return;
+  uint64_t entry_exec = entry.exec_us ? entry.exec_us : 1u;
+  uint64_t entry_fav = sat_mul_u64(entry_exec, static_cast<uint64_t>(entry.bytes.size()));
+  for (uint32_t i = 0; i < CVG_MAP_SIZE; ++i) {
+    if (!(entry.trace_mini[i >> 3] & (1u << (i & 7)))) continue;
+    int32_t cur_idx = sess.top_rated[i];
+    if (cur_idx >= 0) {
+      const auto &cur = sess.global_pool[static_cast<size_t>(cur_idx)];
+      if (entry.unique_state_count < cur.unique_state_count) continue;
+      if (entry.unique_state_count == cur.unique_state_count) {
+        uint64_t cur_exec = cur.exec_us ? cur.exec_us : 1u;
+        uint64_t cur_fav = sat_mul_u64(cur_exec, static_cast<uint64_t>(cur.bytes.size()));
+        if (entry_fav >= cur_fav) continue;
+      }
+    }
+    sess.top_rated[i] = static_cast<int32_t>(pool_idx);
+    sess.score_changed = true;
+  }
+}
+
+static uint32_t cull_global_queue(master_session &sess, uint32_t target_state_id, bool state_aware) {
+  if (sess.score_changed) {
+    sess.score_changed = false;
+    sess.queued_favored = 0;
+    for (auto &seed : sess.global_pool) {
+      if (!seed.is_initial_seed) seed.favored = false;
+      else seed.favored = true;
+    }
+    uint8_t temp_v[CVG_MAP_SIZE >> 3];
+    memset(temp_v, 0xff, sizeof(temp_v));
+    for (uint32_t i = 0; i < CVG_MAP_SIZE; ++i) {
+      int32_t idx = sess.top_rated[i];
+      if (idx >= 0 && (temp_v[i >> 3] & (1u << (i & 7)))) {
+        auto &winner = sess.global_pool[static_cast<size_t>(idx)];
+        if (winner.trace_mini.size() == sizeof(temp_v)) {
+          for (size_t j = 0; j < sizeof(temp_v); ++j) {
+            if (winner.trace_mini[j]) temp_v[j] &= static_cast<uint8_t>(~winner.trace_mini[j]);
+          }
+        }
+        winner.favored = true;
+      }
+    }
+    for (const auto &seed : sess.global_pool) {
+      if (seed.favored) ++sess.queued_favored;
+    }
+  }
+  uint32_t pending_favored = 0;
+  if (state_aware) {
+    auto it = sess.state_seeds.find(target_state_id);
+    if (it == sess.state_seeds.end()) return 0;
+    for (size_t idx : it->second) {
+      const auto &seed = sess.global_pool[idx];
+      if (!seed.favored) continue;
+      if ((seed.generating_state_id == target_state_id || seed.is_initial_seed) &&
+          !is_seed_fuzzed_for_state(sess, target_state_id, seed.id)) {
+        ++pending_favored;
+      }
+    }
+  } else {
+    for (const auto &seed : sess.global_pool) {
+      if (seed.favored && !is_seed_fuzzed_for_state(sess, 0, seed.id)) {
+        ++pending_favored;
+      }
+    }
+  }
+  return pending_favored;
+}
+
+static void merge_piggybacked_stats(master_session &sess, int sid, const cmss_get_seed_req_t &req) {
+  if (sid < 0 || sid >= MAX_PROCESS_CNT) return;
+  if (req.stats_seq != 0) {
+    if (req.stats_seq <= sess.last_stats_seq[sid]) return;
+    sess.last_stats_seq[sid] = req.stats_seq;
+  }
+  if (req.prev_has_seed) {
+    if (req.prev_completed) {
+      sess.was_fuzzed_map[req.prev_target_state_id].insert(req.prev_seed_id);
+    }
+    if (req.prev_det_completed && req.prev_seed_id < sess.global_pool.size()) {
+      sess.global_pool[req.prev_seed_id].det_done = true;
+    }
+  }
+  uint32_t count = req.state_delta_count;
+  if (count > CMSS_MAX_PIGGYBACK_STATES) count = CMSS_MAX_PIGGYBACK_STATES;
+  for (uint32_t i = 0; i < count; ++i) {
+    auto it = sess.state_info.find(req.state_deltas[i].state_id);
+    if (it != sess.state_info.end()) {
+      it->second.fuzzs += req.state_deltas[i].fuzzs_delta;
+    }
+  }
+  if (req.prev_has_seed || count > 0) {
+    ++sess.stats_reports_merged;
+  }
+}
+
+static uint32_t choose_target_state(master_session &sess) {
+  size_t n = sess.state_order.size();
+  if (!n) return 0;
+  if (sess.state_selection_algo == 1) {
+    return sess.state_order[master_rng_next(&sess.rng_state, static_cast<uint32_t>(n))];
+  }
+  if (sess.state_selection_algo == 2 || sess.state_cycles < 5) {
+    uint32_t st = sess.state_order[sess.rr_state_cursor % n];
+    ++sess.rr_state_cursor;
+    if (sess.rr_state_cursor >= n) {
+      sess.rr_state_cursor = 0;
+      if (sess.state_selection_algo == 3) ++sess.state_cycles;
+    }
+    return st;
+  }
+  /* FAVOR weighted sampling after 5 round-robin cycles. */
+  std::vector<uint64_t> prefix(n, 0);
+  uint64_t total_score = 0;
+  for (size_t i = 0; i < n; ++i) {
+    uint32_t st_id = sess.state_order[i];
+    auto &info = sess.state_info[st_id];
+    double f = static_cast<double>(info.fuzzs);
+    double sel = static_cast<double>(info.selected_times);
+    double pd = static_cast<double>(info.paths_discovered);
+    double raw = std::ceil(1000.0 *
+                           std::pow(2.0, -std::log10(std::log10(f + 1.0) * sel + 1.0)) *
+                           std::pow(2.0, std::log(pd + 1.0)));
+    uint32_t sc = 1u;
+    if (std::isnan(raw) || raw < 1.0) sc = 1u;
+    else if (raw >= 1000000000.0) sc = 1000000000u;
+    else sc = static_cast<uint32_t>(raw);
+    info.score = sc;
+    total_score += sc;
+    prefix[i] = total_score;
+  }
+  if (!total_score) return sess.state_order[0];
+  uint64_t rv = master_rng_next64(&sess.rng_state, total_score);
+  for (size_t i = 0; i < n; ++i) {
+    if (rv < prefix[i]) return sess.state_order[i];
+  }
+  return sess.state_order.back();
+}
+
+static size_t choose_seed_for_state(master_session &sess, uint32_t st_id,
+                                    const std::vector<size_t> &candidates,
+                                    uint32_t pending_favored) {
+  size_t n = candidates.size();
+  if (sess.seed_selection_algo == 1) {
+    return candidates[master_rng_next(&sess.rng_state, static_cast<uint32_t>(n))];
+  }
+  size_t &cur = sess.rr_seed_cursor[st_id];
+  if (sess.seed_selection_algo == 2 || n <= 10) {
+    size_t pick = candidates[cur % n];
+    cur = (cur + 1) % n;
+    return pick;
+  }
+  /* FAVOR probabilistic seed selection (matches AFLNet choose_seed). */
+  size_t pick = candidates[cur % n];
+  uint32_t passed_cycles = 0;
+  while (passed_cycles < 5) {
+    pick = candidates[cur % n];
+    if (cur + 1 >= n) {
+      cur = 0;
+      ++passed_cycles;
+    } else {
+      ++cur;
+    }
+    const auto &seed = sess.global_pool[pick];
+    if (seed.generating_state_id != st_id && !seed.is_initial_seed &&
+        master_rng_next(&sess.rng_state, 100) < 90) {
+      continue;
+    }
+    bool fuzzed = is_seed_fuzzed_for_state(sess, st_id, seed.id);
+    if (pending_favored > 0) {
+      if ((fuzzed || !seed.favored) && master_rng_next(&sess.rng_state, 100) < SKIP_TO_NEW_PROB) {
+        continue;
+      }
+      break;
+    } else if (!seed.favored && sess.global_pool.size() > 10) {
+      if (sess.global_queue_cycle > 1 && !fuzzed) {
+        if (master_rng_next(&sess.rng_state, 100) < SKIP_NFAV_NEW_PROB) continue;
+      } else {
+        if (master_rng_next(&sess.rng_state, 100) < SKIP_NFAV_OLD_PROB) continue;
+      }
+      break;
+    }
+    break;
+  }
+  return pick;
+}
+
 static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &msg) {
   if (sess.global_pool.empty()) {
     log_error("master: GET_SEED from=%d with empty global pool", msg.from);
     return IPC_INVALID;
   }
+  cmss_get_seed_req_t req{};
+  memcpy(&req, msg.data, sizeof(req));
+  merge_piggybacked_stats(sess, msg.from, req);
+
   bool use_state_aware = (sess.state_aware_mode != 0 && !sess.state_order.empty());
   uint32_t chosen_state = 0;
   size_t chosen_idx = 0;
@@ -372,26 +579,18 @@ static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &m
   bool found = false;
 
   if (use_state_aware) {
+    if (++sess.state_aware_cycle_dispatches >= sess.global_pool.size()) {
+      sess.state_aware_cycle_dispatches = 0;
+      ++sess.global_queue_cycle;
+    }
     size_t max_tries = std::max<size_t>(sess.state_order.size() * 2u, 16u);
     for (size_t attempt = 0; attempt < max_tries && !found; ++attempt) {
-      uint32_t st_id = 0;
-      if (sess.state_selection_algo == 1) {
-        st_id = sess.state_order[master_rng_next(&sess.rng_state, static_cast<uint32_t>(sess.state_order.size()))];
-      } else {
-        st_id = sess.state_order[sess.rr_state_cursor % sess.state_order.size()];
-        ++sess.rr_state_cursor;
-      }
+      uint32_t st_id = choose_target_state(sess);
+      uint32_t pending_fav = cull_global_queue(sess, st_id, true);
+      sess.state_info[st_id].selected_times++;
       auto it = sess.state_seeds.find(st_id);
       if (it == sess.state_seeds.end() || it->second.empty()) continue;
-      const auto &candidates = it->second;
-      size_t pick = 0;
-      if (sess.seed_selection_algo == 1) {
-        pick = candidates[master_rng_next(&sess.rng_state, static_cast<uint32_t>(candidates.size()))];
-      } else {
-        size_t &cur = sess.rr_seed_cursor[st_id];
-        pick = candidates[cur % candidates.size()];
-        ++cur;
-      }
+      size_t pick = choose_seed_for_state(sess, st_id, it->second, pending_fav);
       if (compute_m2_for_seed(sess.global_pool[pick], true, st_id, &sess.rng_state,
                               &m2_start, &m2_count)) {
         chosen_state = st_id;
@@ -409,11 +608,26 @@ static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &m
       }
     }
   } else {
-    chosen_idx = sess.non_state_cursor % sess.global_pool.size();
-    ++sess.non_state_cursor;
-    if (sess.non_state_cursor >= sess.global_pool.size()) {
-      sess.non_state_cursor = 0;
-      ++sess.global_queue_cycle;
+    uint32_t pending_fav = cull_global_queue(sess, 0, false);
+    size_t n = sess.global_pool.size();
+    for (size_t tries = 0; tries < n * 2u + 1u; ++tries) {
+      chosen_idx = sess.non_state_cursor % n;
+      ++sess.non_state_cursor;
+      if (sess.non_state_cursor >= n) {
+        sess.non_state_cursor = 0;
+        ++sess.global_queue_cycle;
+      }
+      const auto &cand = sess.global_pool[chosen_idx];
+      bool fuzzed = is_seed_fuzzed_for_state(sess, 0, cand.id);
+      if (pending_fav > 0 && (fuzzed || !cand.favored) &&
+          master_rng_next(&sess.rng_state, 100) < SKIP_TO_NEW_PROB) {
+        continue;
+      }
+      if (!pending_fav && !cand.favored && n > 10) {
+        uint32_t skip_prob = (sess.global_queue_cycle > 1 && !fuzzed) ? SKIP_NFAV_NEW_PROB : SKIP_NFAV_OLD_PROB;
+        if (master_rng_next(&sess.rng_state, 100) < skip_prob) continue;
+      }
+      break;
     }
     chosen_state = 0;
     found = compute_m2_for_seed(sess.global_pool[chosen_idx], false, 0, &sess.rng_state,
@@ -426,6 +640,12 @@ static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &m
   }
 
   auto &seed = sess.global_pool[chosen_idx];
+  bool grant_det = false;
+  if (!sess.skip_deterministic && !seed.det_assigned && !seed.det_done) {
+    seed.det_assigned = true;
+    grant_det = true;
+  }
+
   size_t total_bytes = 0;
   if (!cmss_seed_task_total_bytes(static_cast<uint32_t>(seed.bytes.size()),
                                   static_cast<uint32_t>(seed.regions.size()), &total_bytes)) {
@@ -441,7 +661,8 @@ static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &m
 
   cmss_seed_task_hdr_t hdr{};
   hdr.magic = CMSS_SEED_TASK_MAGIC;
-  hdr.flags = (use_state_aware ? CMSS_TASK_FLAG_STATE_AWARE : 0u);
+  hdr.flags = (use_state_aware ? CMSS_TASK_FLAG_STATE_AWARE : 0u) |
+              (grant_det ? CMSS_TASK_FLAG_RUN_DET : 0u);
   hdr.seed_id = seed.id;
   hdr.origin_sid = seed.origin_sid;
   hdr.target_state_id = chosen_state;
@@ -529,6 +750,8 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
   entry.depth = hdr.depth;
   entry.handicap = (sess.global_queue_cycle > 1) ? (sess.global_queue_cycle - 1) : 0;
   entry.exec_us = hdr.exec_us;
+  entry.is_initial_seed = (hdr.flags & CMSS_SEED_FLAG_INITIAL) != 0;
+  entry.favored = entry.is_initial_seed;
   entry.bytes.assign(seed_ptr, seed_ptr + hdr.seed_len);
   entry.regions = std::move(regions);
   entry.state_ids = std::move(state_ids);
@@ -595,9 +818,18 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
   sess.global_ipsm_edges = std::move(next_edges);
   for (uint32_t st : added_states) {
     sess.state_order.push_back(st);
+    auto &info = sess.state_info[st];
+    info.id = st;
+    info.score = 1;
   }
   for (uint32_t st : seed_states) {
     sess.state_seeds[st].push_back(pool_idx);
+    auto &info = sess.state_info[st];
+    info.id = st;
+    info.paths++;
+  }
+  if (!entry.is_initial_seed && sess.state_info.count(entry.generating_state_id)) {
+    sess.state_info[entry.generating_state_id].paths_discovered++;
   }
 
   sess.global_total_cal_us += entry.exec_us ? entry.exec_us : 1u;
@@ -607,6 +839,7 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
 
   sess.global_pool_hashes.insert(std::move(digest));
   sess.global_pool.push_back(std::move(entry));
+  update_bitmap_score(sess, pool_idx);
   ++sess.seeds_archived;
   return acknowledge_cmd(sess.shared, msg.from, ack_cmd, msg.request_id, &sess.pending);
 }
@@ -703,6 +936,7 @@ ipc_status_t master_try_fetch(msg_queue_t* msg_que, mss_message_t* msg, int coun
 
 master_session::master_session(shared_data_t *s) : shared(s) {
   ipc_pending_init(&pending, CMSS_PENDING_BUDGET, CMSS_REQUEST_TIMEOUT_MS);
+  top_rated.fill(-1);
   args_t defaults = args_common(0);
   state_aware_mode = defaults.state_aware_mode;
   state_selection_algo = defaults.state_selection_algo;
@@ -833,6 +1067,10 @@ ipc_status_t master_session::service(bool *did_work) {
         if (status == IPC_OK) get_seed_accepted[msg.from] = msg.request_id;
       }
       if (status != IPC_OK) return status;
+    } else if (msg.cmd == REPORT_STATS && configured[msg.from]) {
+      cmss_get_seed_req_t req{};
+      memcpy(&req, msg.data, sizeof(req));
+      merge_piggybacked_stats(*this, msg.from, req);
     } else return IPC_INVALID;
   }
   uint64_t sent_before = pending.msgs_sent;

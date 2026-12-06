@@ -290,6 +290,22 @@ void cmss_seed_task_free(cmss_seed_task_t *task) {
   memset(task, 0, sizeof(*task));
 }
 
+ipc_status_t cmss_client_report_stats(cmss_client_t *c, const cmss_get_seed_req_t *req) {
+  if (!c || !c->shada || !req) return IPC_INVALID;
+  if (c->failed || shared_data_failed(c->shada)) return IPC_ERROR;
+  if (!req->prev_has_seed && req->state_delta_count == 0) return IPC_OK;
+  uint64_t now = ipc_now_ms();
+  uint64_t req_id = c->next_get_seed_request < UINT64_MAX ? (c->next_get_seed_request + 1) : 1;
+  mss_message_t msg = {.cmd = REPORT_STATS, .from = c->sid, .to = -1,
+                       .len = (int)sizeof(*req), .request_id = req_id,
+                       .created_ms = now, .origin_sid = c->sid};
+  memcpy(msg.data, req, sizeof(*req));
+  if (message_validate(&msg, message_real_length(&msg), c->shada->slave_count) != IPC_OK) {
+    return IPC_INVALID;
+  }
+  return slave_send(c->msg_que, &msg, message_real_length(&msg));
+}
+
 ipc_status_t cmss_client_get_seed(cmss_client_t *c, const cmss_get_seed_req_t *req,
                                   cmss_seed_task_t *task_out, volatile uint8_t *stop_flag) {
   if (!c || !c->shada || !task_out) return c ? fail(c, IPC_INVALID) : IPC_INVALID;

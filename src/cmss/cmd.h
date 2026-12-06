@@ -13,5 +13,6 @@ typedef enum {
   SEED_TASK,
   SUBMIT_SEED,
   SUBMIT_ACK,
+  REPORT_STATS,
 } cmd_t;
 

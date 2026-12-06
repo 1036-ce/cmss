@@ -23,8 +23,9 @@ extern "C" {
 #define CMSS_BOOTSTRAP_READY    UINT32_C(1)
 #define CMSS_BOOTSTRAP_FAILED   UINT32_C(2)
 
-#define CMSS_MAX_SEED_REGIONS   UINT32_C(4096)
-#define CMSS_MAX_STATE_ENTRIES  UINT32_C(65536)
+#define CMSS_MAX_SEED_REGIONS     UINT32_C(4096)
+#define CMSS_MAX_STATE_ENTRIES    UINT32_C(65536)
+#define CMSS_MAX_PIGGYBACK_STATES UINT32_C(64)
 
 typedef struct {
   int32_t start_byte;
@@ -32,6 +33,11 @@ typedef struct {
   uint32_t state_offset;
   uint32_t state_count;
 } cmss_wire_region_t;
+
+typedef struct {
+  uint32_t state_id;
+  uint32_t fuzzs_delta;
+} cmss_state_fuzz_delta_t;
 
 typedef struct {
   uint32_t magic;
@@ -60,10 +66,14 @@ typedef struct {
 } cmss_bootstrap_done_t;
 
 typedef struct {
+  uint64_t stats_seq;
   uint32_t prev_seed_id;
   uint32_t prev_target_state_id;
   uint32_t prev_completed;
-  uint32_t reserved;
+  uint32_t prev_has_seed;
+  uint32_t prev_det_completed;
+  uint32_t state_delta_count;
+  cmss_state_fuzz_delta_t state_deltas[CMSS_MAX_PIGGYBACK_STATES];
 } cmss_get_seed_req_t;
 
 typedef struct {

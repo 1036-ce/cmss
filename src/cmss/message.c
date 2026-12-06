@@ -55,6 +55,8 @@ ipc_status_t message_validate(const mss_message_t *msg, int frame_length, int co
       return (from_slave && msg->len == (int)sizeof(cmss_slot_ref_t)) ? IPC_OK : IPC_INVALID;
     case SUBMIT_ACK:
       return (from_master && !msg->len) ? IPC_OK : IPC_INVALID;
+    case REPORT_STATS:
+      return (from_slave && msg->len == (int)sizeof(cmss_get_seed_req_t)) ? IPC_OK : IPC_INVALID;
     default: return IPC_INVALID;
   }
 }

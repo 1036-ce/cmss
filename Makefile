@@ -107,6 +107,7 @@ test-ipc: $(OUT)/checks/test-ipc $(OUT)/checks/test-ipc-session
 	$(OUT)/checks/test-ipc-session limits $(OUT)/checks
 	$(OUT)/checks/test-ipc-session bootstrap $(OUT)/checks
 	$(OUT)/checks/test-ipc-session centralized-loop $(OUT)/checks
+	$(OUT)/checks/test-ipc-session favor-scheduler $(OUT)/checks
 $(OUT)/checks/test-ipc: tests/instrumentation/test-ipc.c $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread

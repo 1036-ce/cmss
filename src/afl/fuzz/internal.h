@@ -263,6 +263,8 @@ u8 is_state_sequence_interesting(unsigned int *state_sequence, unsigned int stat
 void update_region_annotations(struct queue_entry* q);
 u8* choose_source_region(u32 *out_len);
 void update_fuzzs();
+void cmss_reset_local_state_fuzzs(void);
+void cmss_export_local_state_fuzzs(cmss_get_seed_req_t *req);
 u32 index_search(u32 *A, u32 n, u32 val);
 u32 update_scores_and_select_next_state(u8 mode);
 unsigned int choose_target_state(u8 mode);

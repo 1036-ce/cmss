@@ -375,6 +375,7 @@ static void centralized_loop() {
   hdr.exec_cksum = 0x11223344u;
   hdr.depth = 1;
   hdr.exec_us = 400;
+  hdr.trace_mini[0] = 1;
   CHECK(cmss_client_send_bootstrap_seed(&c0, &hdr, (const uint8_t *)raw0.data(), regs0, states0) == IPC_OK);
   CHECK(master.service() == IPC_OK);
   mss_message_t unused{};
@@ -435,6 +436,8 @@ static void centralized_loop() {
   shdr.region_count = 2;
   shdr.total_state_entries = 5;
   shdr.depth = 2;
+  shdr.trace_mini[0] = 0;
+  shdr.trace_mini[1] = 1;
   CHECK(cmss_client_submit_seed(&c1, &shdr, (const uint8_t *)raw1.data(), regs1, states1) == IPC_OK);
   CHECK(master.service() == IPC_OK);
   CHECK(cmss_client_try_fetch(&c1, &unused) == IPC_EMPTY && c1.pending.bytes == 0);
@@ -481,7 +484,7 @@ static void centralized_loop() {
     cycles[k] = thdr.global_queue_cycle;
   }
   CHECK(seen_ids[0] == 0 && seen_ids[1] == 1 && seen_ids[2] == 0);
-  CHECK(cycles[0] == 1 && cycles[1] == 2 && cycles[2] == 2);
+  CHECK(cycles[1] == cycles[0] + 1 && cycles[2] == cycles[1]);
 
   /* 6) Verify shared_data_all_same_endpoint() for homogeneous netns vs heterogeneous ports. */
   s->slots[0].owner_pid = getpid();
@@ -569,6 +572,197 @@ static void centralized_loop() {
   CHECK(!munmap(s, total));
   puts("PASS: centralized GET_SEED/SEED_TASK/SUBMIT_SEED loop, M2 validation, dedup, zero broadcast");
 }
+
+static void favor_scheduler() {
+  size_t total = shared_data_total_size(3);
+  auto *s = (shared_data_t *)mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(s != MAP_FAILED);
+  shared_data_init_sized(3, s, total);
+  master_session master(s);
+  configure(master);
+  auto c0 = local(s, 0), c1 = local(s, 1);
+
+  auto make_seed = [&](cmss_client_t &cli, bool is_boot, const std::string &body,
+                       uint32_t uniq_states, uint64_t exec_us, uint32_t depth,
+                       uint32_t gen_state, uint32_t bit_idx) {
+    std::string m1 = "OPTIONS " + body + "\r\n\r\n";
+    std::string m2 = "DESCRIBE " + body + "\r\n\r\n";
+    std::string raw = m1 + m2;
+    cmss_wire_region_t regs[2] = {
+        {0, (int32_t)m1.size() - 1, 0, 2},
+        {(int32_t)m1.size(), (int32_t)raw.size() - 1, 2, 3},
+    };
+    uint32_t sts[5] = {0, 200, 0, 200, 300};
+    cmss_seed_payload_hdr_t hdr{};
+    hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
+    hdr.flags = is_boot ? CMSS_SEED_FLAG_INITIAL : CMSS_SEED_FLAG_NEW_COV;
+    hdr.seed_len = (uint32_t)raw.size();
+    hdr.region_count = 2;
+    hdr.total_state_entries = 5;
+    hdr.generating_state_id = gen_state;
+    hdr.unique_state_count = uniq_states;
+    hdr.bitmap_size = 100;
+    hdr.exec_cksum = 0x55aa0000u + bit_idx;
+    hdr.depth = depth;
+    hdr.exec_us = exec_us;
+    hdr.trace_mini[bit_idx >> 3] |= (uint8_t)(1u << (bit_idx & 7));
+    if (is_boot) {
+      CHECK(cmss_client_send_bootstrap_seed(&cli, &hdr, (const uint8_t *)raw.data(), regs, sts) == IPC_OK);
+    } else {
+      CHECK(cmss_client_submit_seed(&cli, &hdr, (const uint8_t *)raw.data(), regs, sts) == IPC_OK);
+    }
+    CHECK(master.service() == IPC_OK);
+    mss_message_t unused{};
+    CHECK(cmss_client_try_fetch(&cli, &unused) == IPC_EMPTY && cli.pending.bytes == 0);
+  };
+
+  /* 1) top_rated & cull_queue: unique_state_count wins first, then smaller exec_us * len;
+        initial seed keeps favored=true. */
+  make_seed(c0, true, "seed0_init", 2, 1000, 1, 0, 0);
+  CHECK(cmss_client_send_bootstrap_done(&c0, 1, 1, 3) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  mss_message_t unused{};
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+
+  make_seed(c1, false, "seed1_slower_more_states", 3, 2000, 2, 200, 0);
+  CHECK(master.top_rated[0] == 1);
+  make_seed(c1, false, "seed2_fast", 3, 100, 2, 200, 0);
+  CHECK(master.top_rated[0] == 2);
+
+  /* 2) Deterministic single-assignment guard (skip_deterministic = 0) + cull_queue trigger. */
+  master.skip_deterministic = 0;
+  master.state_selection_algo = 3; /* FAVOR */
+  master.seed_selection_algo = 3;  /* FAVOR */
+
+  auto do_get = [&](cmss_client_t &cli, const cmss_get_seed_req_t &req) {
+    cmss_seed_task_hdr_t out{};
+    uint64_t req_id = ++cli.next_get_seed_request;
+    mss_message_t gmsg{};
+    gmsg.cmd = GET_SEED; gmsg.from = cli.sid; gmsg.to = -1;
+    gmsg.request_id = req_id; gmsg.origin_sid = cli.sid;
+    gmsg.len = sizeof(req); memcpy(gmsg.data, &req, sizeof(req));
+    CHECK(ipc_pending_add(&cli.pending, 0, &gmsg, SEED_TASK, ipc_now_ms(), 0) == IPC_OK);
+    CHECK(ipc_pending_pump(&cli.pending, cli.shada, true, ipc_now_ms()) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    mss_message_t resp{};
+    CHECK(cmss_client_try_fetch(&cli, &resp) == IPC_OK && resp.cmd == SEED_TASK && resp.request_id == req_id);
+    uint8_t *slot = shared_data_downlink_slot(s, cli.sid, nullptr);
+    memcpy(&out, slot, sizeof(out));
+    return out;
+  };
+
+  cmss_get_seed_req_t empty_req{};
+  int det_grants_per_seed[3] = {0, 0, 0};
+  for (int i = 0; i < 6; ++i) {
+    auto h = do_get(i % 2 == 0 ? c0 : c1, empty_req);
+    CHECK(h.seed_id < 3);
+    if (h.flags & CMSS_TASK_FLAG_RUN_DET) det_grants_per_seed[h.seed_id]++;
+  }
+  /* After cull_queue: seed 0 (initial) & seed 2 (top_rated winner) are favored; seed 1 is not. */
+  CHECK(master.global_pool[0].favored == true);
+  CHECK(master.global_pool[1].favored == false);
+  CHECK(master.global_pool[2].favored == true);
+  /* No seed may receive RUN_DET more than once across concurrent workers. */
+  for (int id = 0; id < 3; ++id) {
+    CHECK(det_grants_per_seed[id] <= 1);
+  }
+
+  /* 3) Piggybacked state_fuzzs + was_fuzzed_map + det_done + REPORT_STATS idempotency. */
+  cmss_get_seed_req_t pig{};
+  pig.stats_seq = 1;
+  pig.prev_seed_id = 0;
+  pig.prev_target_state_id = 200;
+  pig.prev_completed = 1;
+  pig.prev_has_seed = 1;
+  pig.prev_det_completed = 1;
+  pig.state_delta_count = 2;
+  pig.state_deltas[0] = {200, 17};
+  pig.state_deltas[1] = {0, 5};
+  do_get(c0, pig);
+  CHECK(master.was_fuzzed_map[200].count(0) == 1);
+  CHECK(master.global_pool[0].det_done == true);
+  CHECK(master.state_info[200].fuzzs == 17);
+  CHECK(master.state_info[0].fuzzs == 5);
+
+  /* Sending REPORT_STATS with the exact same stats_seq from c0 must be ignored (no double-count). */
+  CHECK(cmss_client_report_stats(&c0, &pig) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(master.state_info[200].fuzzs == 17);
+
+  /* Fresh stats_seq from c1 merges once, and out-of-range state_delta_count is safely clamped. */
+  cmss_get_seed_req_t flush_req{};
+  flush_req.stats_seq = 1;
+  flush_req.state_delta_count = CMSS_MAX_PIGGYBACK_STATES + 10u;
+  flush_req.state_deltas[0] = {200, 9};
+  CHECK(cmss_client_report_stats(&c1, &flush_req) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(master.state_info[200].fuzzs == 26);
+
+  /* 4) FAVOR switches from 5-cycle round-robin to weighted scoring, advances global_queue_cycle
+        in state-aware mode, and saturates high scores rather than dropping to 1. */
+  uint32_t cycle_before = master.global_queue_cycle;
+  for (int i = 0; i < 20; ++i) {
+    do_get(c0, empty_req);
+  }
+  CHECK(master.state_cycles >= 5);
+  CHECK(master.global_queue_cycle > cycle_before);
+  CHECK(master.state_info[200].score > 0 && master.state_info[0].score > 0);
+  CHECK(master.state_info[200].paths_discovered >= 2);
+
+  /* 5) Exercise candidates.size() > 10 FAVOR seed selection on a new state 400 unreachable
+        from initial seed 0, plus high-score saturation. */
+  for (int k = 0; k < 12; ++k) {
+    std::string m1 = "OPTIONS s400_" + std::to_string(k) + "\r\n\r\n";
+    std::string m2 = "DESCRIBE s400_" + std::to_string(k) + "\r\n\r\n";
+    std::string raw = m1 + m2;
+    cmss_wire_region_t regs[2] = {
+        {0, (int32_t)m1.size() - 1, 0, 2},
+        {(int32_t)m1.size(), (int32_t)raw.size() - 1, 2, 3},
+    };
+    uint32_t sts[5] = {0, 400, 0, 400, 404};
+    cmss_seed_payload_hdr_t hdr{};
+    hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
+    hdr.flags = CMSS_SEED_FLAG_NEW_COV;
+    hdr.seed_len = (uint32_t)raw.size();
+    hdr.region_count = 2;
+    hdr.total_state_entries = 5;
+    hdr.generating_state_id = 400;
+    hdr.unique_state_count = 3;
+    hdr.bitmap_size = 100;
+    hdr.exec_cksum = 0x7700u + (uint32_t)k;
+    hdr.depth = 2;
+    hdr.exec_us = 100 + (uint64_t)k;
+    hdr.trace_mini[(10 + k) >> 3] |= (uint8_t)(1u << ((10 + k) & 7));
+    CHECK(cmss_client_submit_seed(&c1, &hdr, (const uint8_t *)raw.data(), regs, sts) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    CHECK(cmss_client_try_fetch(&c1, &unused) == IPC_EMPTY && c1.pending.bytes == 0);
+  }
+  CHECK(master.state_seeds[400].size() == 12);
+  /* Huge paths_discovered must saturate to 1000000000u instead of falling back to 1u. */
+  master.state_info[400].paths_discovered = 1000000000ULL;
+  for (int i = 0; i < 6; ++i) {
+    auto h = do_get(c0, empty_req);
+    CHECK(h.m2_start_region_id < h.region_count && h.m2_region_count >= 1);
+  }
+  CHECK(master.state_info[400].score == 1000000000u);
+
+  /* 6) perf_score reflects handicap & depth and decrements handicap. */
+  master.global_queue_cycle = 5; /* new seed gets handicap = 4 */
+  make_seed(c0, false, "seed_deep", 3, 100, 16, 200, 1);
+  uint32_t deep_id = static_cast<uint32_t>(master.global_pool.size() - 1);
+  CHECK(master.global_pool[deep_id].handicap == 4);
+  master.state_aware_mode = 0;
+  master.non_state_cursor = deep_id;
+  auto deep_task = do_get(c0, empty_req);
+  CHECK(deep_task.seed_id == deep_id && deep_task.perf_score == 1600);
+  CHECK(master.global_pool[deep_id].handicap == 0);
+
+  ipc_pending_clear(&c0.pending);
+  ipc_pending_clear(&c1.pending);
+  shared_data_dtor(3, s);
+  CHECK(!munmap(s, total));
+  puts("PASS: FAVOR top_rated/cull_queue, 5-cycle->weighted scoring, piggybacked state_fuzzs/REPORT_STATS, det guard, perf_score");
+}
 int main(int argc,char **argv) {
   CHECK(argc==3);alarm(15);std::string path=std::string(argv[2])+"/ipc-session-XXXXXX";
   CHECK(mkdtemp(path.data()));CHECK(!chdir(path.c_str()));CHECK(!mkdir("master",0700));
@@ -581,6 +775,7 @@ int main(int argc,char **argv) {
   else if(!strcmp(argv[1],"mixed"))mixed_confirmations(s);
   else if(!strcmp(argv[1],"bootstrap"))bootstrap();
   else if(!strcmp(argv[1],"centralized-loop"))centralized_loop();
+  else if(!strcmp(argv[1],"favor-scheduler"))favor_scheduler();
   else { CHECK(!strcmp(argv[1],"limits"));limits(s); }
   shared_data_dtor(3,s);CHECK(!munmap(s,sizeof(*s)));return 0;
 }

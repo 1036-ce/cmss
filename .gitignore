@@ -6,6 +6,8 @@
 /docs/
 /compile_commands.json
 /.codex/
+/.agents/
+/.scratch/
 __pycache__/
 AGENTS.md
 plan.md

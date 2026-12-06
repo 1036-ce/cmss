@@ -3,9 +3,11 @@
 extern "C" {
 #include "fuzz/cmss_client.h"
 }
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <thread>
 #include <cstring>
 #include <cstdio>
 #include <sys/stat.h>
@@ -343,6 +345,230 @@ static void bootstrap(void) {
   CHECK(!munmap(s2, total2));
   puts("PASS: bootstrap pool ingests 1MiB/multi-region seeds, deduplicates, exports master/, gates readiness, rejects bad slots/zero-state");
 }
+
+static void centralized_loop() {
+  size_t total = shared_data_total_size(3);
+  auto *s = (shared_data_t *)mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(s != MAP_FAILED);
+  shared_data_init_sized(3, s, total);
+  master_session master(s);
+  configure(master);
+  auto c0 = local(s, 0), c1 = local(s, 1), c2 = local(s, 2);
+
+  /* 1) Bootstrap single 2-region seed: region0 reaches 200, region1 reaches 300 (terminal). */
+  std::string m1 = "OPTIONS rtsp://127.0.0.1:8554/ RTSP/1.0\r\n\r\n";
+  std::string m2 = "DESCRIBE rtsp://127.0.0.1:8554/a RTSP/1.0\r\n\r\n";
+  std::string raw0 = m1 + m2;
+  cmss_wire_region_t regs0[2] = {
+      {0, (int32_t)m1.size() - 1, 0, 2},
+      {(int32_t)m1.size(), (int32_t)raw0.size() - 1, 2, 3},
+  };
+  uint32_t states0[5] = {0, 200, 0, 200, 300};
+  cmss_seed_payload_hdr_t hdr{};
+  hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
+  hdr.flags = CMSS_SEED_FLAG_INITIAL;
+  hdr.seed_len = (uint32_t)raw0.size();
+  hdr.region_count = 2;
+  hdr.total_state_entries = 5;
+  hdr.unique_state_count = 3;
+  hdr.bitmap_size = 120;
+  hdr.exec_cksum = 0x11223344u;
+  hdr.depth = 1;
+  hdr.exec_us = 400;
+  CHECK(cmss_client_send_bootstrap_seed(&c0, &hdr, (const uint8_t *)raw0.data(), regs0, states0) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  mss_message_t unused{};
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+  CHECK(cmss_client_send_bootstrap_done(&c0, 1, 1, 3) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+  CHECK(shared_data_bootstrap_state(s) == CMSS_BOOTSTRAP_READY);
+
+  /* 2) Single-seed concurrent GET_SEED across sid=0 and sid=1 in ROUND_ROBIN & RANDOM;
+        terminal state 300 (invalid M2) must never be dispatched. */
+  master.state_selection_algo = 2; /* ROUND_ROBIN */
+  master.seed_selection_algo = 2;
+  for (int round = 0; round < 4; ++round) {
+    cmss_client_t *cli = (round % 2 == 0) ? &c0 : &c1;
+    cmss_get_seed_req_t req{};
+    cmss_seed_task_t task{};
+    /* Send GET_SEED manually via non-blocking pattern: service master in a helper thread or call send+service+fetch. */
+    uint64_t req_id = ++cli->next_get_seed_request;
+    mss_message_t gmsg{};
+    gmsg.cmd = GET_SEED; gmsg.from = cli->sid; gmsg.to = -1;
+    gmsg.request_id = req_id; gmsg.origin_sid = cli->sid;
+    gmsg.len = sizeof(req); memcpy(gmsg.data, &req, sizeof(req));
+    CHECK(ipc_pending_add(&cli->pending, 0, &gmsg, SEED_TASK, ipc_now_ms(), 0) == IPC_OK);
+    CHECK(ipc_pending_pump(&cli->pending, cli->shada, true, ipc_now_ms()) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    mss_message_t resp{};
+    CHECK(cmss_client_try_fetch(cli, &resp) == IPC_OK && resp.cmd == SEED_TASK && resp.request_id == req_id);
+    cmss_slot_ref_t ref{}; memcpy(&ref, resp.data, sizeof(ref));
+    size_t cap = 0;
+    uint8_t *slot = shared_data_downlink_slot(s, cli->sid, &cap);
+    CHECK(slot && ref.payload_len <= cap);
+    cmss_seed_task_hdr_t thdr{}; memcpy(&thdr, slot, sizeof(thdr));
+    CHECK(thdr.magic == CMSS_SEED_TASK_MAGIC);
+    CHECK(thdr.seed_id == 0);
+    CHECK(thdr.target_state_id != 300); /* terminal state skipped */
+    CHECK(thdr.m2_start_region_id < thdr.region_count && thdr.m2_region_count >= 1);
+    CHECK(thdr.m2_start_region_id + thdr.m2_region_count <= thdr.region_count);
+    CHECK(thdr.perf_score >= 10 && thdr.seed_len == raw0.size());
+    CHECK(memcmp(slot + sizeof(thdr), raw0.data(), raw0.size()) == 0);
+    cmss_seed_task_free(&task);
+  }
+  master.state_selection_algo = 1; /* RANDOM */
+  master.seed_selection_algo = 1;
+
+  /* 3) SUBMIT_SEED from sid=1 with binary NUL + new state 400: ingests, updates ipsm.dot, NO broadcast. */
+  std::string n1("A\0B", 3);
+  std::string n2 = "SETUP rtsp://127.0.0.1:8554/b RTSP/1.0\r\n\r\n";
+  std::string raw1 = n1 + n2;
+  cmss_wire_region_t regs1[2] = {
+      {0, (int32_t)n1.size() - 1, 0, 2},
+      {(int32_t)n1.size(), (int32_t)raw1.size() - 1, 2, 3},
+  };
+  uint32_t states1[5] = {0, 200, 0, 200, 400};
+  cmss_seed_payload_hdr_t shdr = hdr;
+  shdr.flags = CMSS_SEED_FLAG_NEW_COV;
+  shdr.seed_len = (uint32_t)raw1.size();
+  shdr.region_count = 2;
+  shdr.total_state_entries = 5;
+  shdr.depth = 2;
+  CHECK(cmss_client_submit_seed(&c1, &shdr, (const uint8_t *)raw1.data(), regs1, states1) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(cmss_client_try_fetch(&c1, &unused) == IPC_EMPTY && c1.pending.bytes == 0);
+  CHECK(master.global_pool.size() == 2);
+  CHECK(master.downlink_broadcasts == 0);
+  /* Verify sid=0 and sid=2 received NO broadcast SYNC_SEED. */
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY);
+  CHECK(cmss_client_try_fetch(&c2, &unused) == IPC_EMPTY);
+  CHECK(std::filesystem::exists("master/queue/id:000001,src:sid1"));
+  CHECK(std::filesystem::exists("master/replayable-queue/id:000001,src:sid1"));
+  {
+    std::ifstream dot("master/ipsm.dot");
+    std::string dot_text((std::istreambuf_iterator<char>(dot)), {});
+    CHECK(dot_text.find("400") != std::string::npos);
+  }
+
+  /* 4) Duplicate SUBMIT_SEED from sid=2 is deduplicated via SHA-512. */
+  CHECK(cmss_client_submit_seed(&c2, &shdr, (const uint8_t *)raw1.data(), regs1, states1) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(cmss_client_try_fetch(&c2, &unused) == IPC_EMPTY && c2.pending.bytes == 0);
+  CHECK(master.global_pool.size() == 2 && master.seeds_deduped == 1);
+
+  /* 5) Non-state-aware mode cycles through pool and increments global_queue_cycle. */
+  master.state_aware_mode = 0;
+  uint32_t seen_ids[3] = {99, 99, 99};
+  uint32_t cycles[3] = {0, 0, 0};
+  for (int k = 0; k < 3; ++k) {
+    cmss_get_seed_req_t req{};
+    uint64_t req_id = ++c0.next_get_seed_request;
+    mss_message_t gmsg{};
+    gmsg.cmd = GET_SEED; gmsg.from = 0; gmsg.to = -1;
+    gmsg.request_id = req_id; gmsg.origin_sid = 0;
+    gmsg.len = sizeof(req); memcpy(gmsg.data, &req, sizeof(req));
+    CHECK(ipc_pending_add(&c0.pending, 0, &gmsg, SEED_TASK, ipc_now_ms(), 0) == IPC_OK);
+    CHECK(ipc_pending_pump(&c0.pending, c0.shada, true, ipc_now_ms()) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    mss_message_t resp{};
+    CHECK(cmss_client_try_fetch(&c0, &resp) == IPC_OK && resp.cmd == SEED_TASK);
+    uint8_t *slot = shared_data_downlink_slot(s, 0, nullptr);
+    cmss_seed_task_hdr_t thdr{}; memcpy(&thdr, slot, sizeof(thdr));
+    CHECK((thdr.flags & CMSS_TASK_FLAG_STATE_AWARE) == 0);
+    CHECK(thdr.m2_start_region_id < thdr.region_count && thdr.m2_region_count >= 1);
+    seen_ids[k] = thdr.seed_id;
+    cycles[k] = thdr.global_queue_cycle;
+  }
+  CHECK(seen_ids[0] == 0 && seen_ids[1] == 1 && seen_ids[2] == 0);
+  CHECK(cycles[0] == 1 && cycles[1] == 2 && cycles[2] == 2);
+
+  /* 6) Verify shared_data_all_same_endpoint() for homogeneous netns vs heterogeneous ports. */
+  s->slots[0].owner_pid = getpid();
+  s->slots[0].protocol = 1; s->slots[0].port = 8554; strcpy(s->slots[0].host, "127.0.0.1");
+  __atomic_store_n(&s->slots[0].endpoint_registered, 1, __ATOMIC_RELEASE);
+  s->slots[1].owner_pid = getpid();
+  s->slots[1].protocol = 1; s->slots[1].port = 8554; strcpy(s->slots[1].host, "127.0.0.1");
+  __atomic_store_n(&s->slots[1].endpoint_registered, 1, __ATOMIC_RELEASE);
+  CHECK(shared_data_all_same_endpoint(s, 1, "127.0.0.1", 8554));
+  CHECK(!shared_data_all_same_endpoint(s, 1, "127.0.0.1", 8555));
+  s->slots[1].port = 8555;
+  CHECK(!shared_data_all_same_endpoint(s, 1, "127.0.0.1", 8554));
+
+  /* 7) Exercise high-level cmss_client_get_seed() API via concurrent master thread,
+        plus idempotent duplicate GET_SEED / SUBMIT_SEED. */
+  {
+    volatile uint8_t stop_flag = 0;
+    std::atomic<bool> stop_master{false};
+    std::thread mthr([&]() {
+      while (!stop_master.load(std::memory_order_acquire)) {
+        master.service();
+        usleep(200);
+      }
+    });
+    cmss_get_seed_req_t req{};
+    cmss_seed_task_t task{};
+    CHECK(cmss_client_get_seed(&c1, &req, &task, &stop_flag) == IPC_OK);
+    CHECK(task.hdr.magic == CMSS_SEED_TASK_MAGIC && task.bytes && task.regions);
+    CHECK(task.hdr.m2_start_region_id < task.hdr.region_count && task.hdr.m2_region_count >= 1);
+    cmss_seed_task_free(&task);
+    CHECK(task.bytes == nullptr && task.regions == nullptr);
+    stop_master.store(true, std::memory_order_release);
+    mthr.join();
+
+    /* Duplicate GET_SEED with already-accepted request_id returns idempotent SEED_TASK. */
+    mss_message_t dup_g{};
+    dup_g.cmd = GET_SEED; dup_g.from = 1; dup_g.to = -1;
+    dup_g.request_id = c1.next_get_seed_request; dup_g.origin_sid = 1;
+    dup_g.len = sizeof(req); memcpy(dup_g.data, &req, sizeof(req));
+    CHECK(slave_send(&s->msg_que, &dup_g, message_real_length(&dup_g)) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    mss_message_t dup_resp{};
+    CHECK(slave_try_fetch(&s->ring_bufs[1], &dup_resp) == IPC_OK &&
+          dup_resp.cmd == SEED_TASK && dup_resp.request_id == dup_g.request_id);
+
+    /* Duplicate SUBMIT_SEED with already-accepted request_id returns idempotent SUBMIT_ACK. */
+    size_t pool_before = master.global_pool.size();
+    cmss_slot_ref_t sref{(uint32_t)(sizeof(shdr) + raw1.size() + sizeof(regs1) + sizeof(states1)), 0};
+    mss_message_t dup_s{};
+    dup_s.cmd = SUBMIT_SEED; dup_s.from = 1; dup_s.to = -1;
+    dup_s.request_id = c1.next_submit_request; dup_s.origin_sid = 1;
+    dup_s.len = sizeof(sref); memcpy(dup_s.data, &sref, sizeof(sref));
+    CHECK(slave_send(&s->msg_que, &dup_s, message_real_length(&dup_s)) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    CHECK(master.global_pool.size() == pool_before);
+    mss_message_t dup_ack{};
+    CHECK(slave_try_fetch(&s->ring_bufs[1], &dup_ack) == IPC_OK &&
+          dup_ack.cmd == SUBMIT_ACK && dup_ack.request_id == dup_s.request_id);
+  }
+
+  /* 8) Corrupted SEED_TASK in downlink slot is rejected by cmss_client_get_seed(). */
+  {
+    volatile uint8_t stop_flag = 0;
+    uint64_t next_id = c2.next_get_seed_request + 1;
+    uint8_t *dslot = shared_data_downlink_slot(s, 2, nullptr);
+    cmss_seed_task_hdr_t bad{};
+    bad.magic = 0xDEADBEEFu;
+    memcpy(dslot, &bad, sizeof(bad));
+    cmss_slot_ref_t bad_ref{(uint32_t)sizeof(bad), 0};
+    mss_message_t bad_task{};
+    bad_task.cmd = SEED_TASK; bad_task.from = -1; bad_task.to = 2;
+    bad_task.request_id = next_id; bad_task.origin_sid = -1;
+    bad_task.len = sizeof(bad_ref); memcpy(bad_task.data, &bad_ref, sizeof(bad_ref));
+    CHECK(master_send_one(2, s, &bad_task, message_real_length(&bad_task)) == IPC_OK);
+    cmss_get_seed_req_t req{};
+    cmss_seed_task_t task{};
+    CHECK(cmss_client_get_seed(&c2, &req, &task, &stop_flag) == IPC_INVALID);
+    cmss_seed_task_free(&task);
+  }
+
+  ipc_pending_clear(&c0.pending);
+  ipc_pending_clear(&c1.pending);
+  ipc_pending_clear(&c2.pending);
+  shared_data_dtor(3, s);
+  CHECK(!munmap(s, total));
+  puts("PASS: centralized GET_SEED/SEED_TASK/SUBMIT_SEED loop, M2 validation, dedup, zero broadcast");
+}
 int main(int argc,char **argv) {
   CHECK(argc==3);alarm(15);std::string path=std::string(argv[2])+"/ipc-session-XXXXXX";
   CHECK(mkdtemp(path.data()));CHECK(!chdir(path.c_str()));CHECK(!mkdir("master",0700));
@@ -354,6 +580,7 @@ int main(int argc,char **argv) {
   else if(!strcmp(argv[1],"duplicates"))duplicates(s);
   else if(!strcmp(argv[1],"mixed"))mixed_confirmations(s);
   else if(!strcmp(argv[1],"bootstrap"))bootstrap();
+  else if(!strcmp(argv[1],"centralized-loop"))centralized_loop();
   else { CHECK(!strcmp(argv[1],"limits"));limits(s); }
   shared_data_dtor(3,s);CHECK(!munmap(s,sizeof(*s)));return 0;
 }

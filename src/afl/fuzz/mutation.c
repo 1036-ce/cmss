@@ -138,7 +138,8 @@ u8 common_fuzz_stuff_orig(char** argv, u8* out_buf, u32 len) {
   u8 is_interesting = save_if_interesting(argv, out_buf, len, fault);
 
   // save_if_interesting already atomically claimed new bits in shared cvg_map
-  if (is_interesting) {
+  // and in centralized mode already submitted via SUBMIT_SEED.
+  if (is_interesting && !active_task_mode) {
     uint64_t discovered_ms = ipc_now_ms();
     cmss_client_record_discovery(&client, is_interesting);
     seed_info_t seed_info;
@@ -160,6 +161,15 @@ u8 common_fuzz_stuff_orig(char** argv, u8* out_buf, u32 len) {
 }
 
 u8 common_fuzz_stuff(char** argv, u8* out_buf, u32 len) {
+  if (active_task_mode) {
+    if (client.shada &&
+        (__atomic_load_n(&client.shada->stopping, __ATOMIC_ACQUIRE) ||
+         shared_data_failed(client.shada))) {
+      stop_soon = 1;
+    }
+    if (stop_soon) return 1;
+    return common_fuzz_stuff_orig(argv, out_buf, len);
+  }
   cmss_process_messages(argv);
   if (stop_soon) return 1;
   return common_fuzz_stuff_orig(argv, out_buf, len);
@@ -492,9 +502,9 @@ u8 fuzz_one(char** argv) {
 
 #else
 
-  //Skip some steps if in state_aware_mode because in this mode
-  //the seed is selected based on state-aware algorithms
-  if (state_aware_mode) {
+  //Skip some steps if in state_aware_mode or centralized task mode because
+  //the seed is already selected by the scheduler.
+  if (active_task_mode || state_aware_mode) {
     goto AFLNET_REGIONS_SELECTION;
   }
 
@@ -545,7 +555,10 @@ AFLNET_REGIONS_SELECTION:;
   and M2_region_count which is the total number of regions in M2. How the information is identified is
   state aware dependent. However, once the information is clear, the code for fuzzing preparation is the same */
 
-  if (state_aware_mode) {
+  if (active_task_mode) {
+    M2_start_region_ID = active_task_m2_start;
+    M2_region_count = active_task_m2_count;
+  } else if (state_aware_mode) {
     /* In state aware mode, select M2 based on the targeted state ID */
     u32 total_region = queue_cur->region_count;
     if (total_region == 0) PFATAL("0 region found for %s", queue_cur->fname);
@@ -607,7 +620,12 @@ AFLNET_REGIONS_SELECTION:;
   }
 
   /* Construct the kl_messages linked list and identify boundary pointers (M2_prev and M2_next) */
-  kl_messages = construct_kl_messages(queue_cur->fname, queue_cur->regions, queue_cur->region_count);
+  if (active_task_mode) {
+    kl_messages = construct_kl_messages_from_mem(active_task_bytes, active_task_len,
+                                                 queue_cur->regions, queue_cur->region_count);
+  } else {
+    kl_messages = construct_kl_messages(queue_cur->fname, queue_cur->regions, queue_cur->region_count);
+  }
 
   kliter_t(lms) *it;
 
@@ -661,7 +679,7 @@ AFLNET_REGIONS_SELECTION:;
    * PERFORMANCE SCORE *
    *********************/
 
-  orig_perf = perf_score = calculate_score(queue_cur);
+  orig_perf = perf_score = active_task_mode ? active_task_perf_score : calculate_score(queue_cur);
 
   /* Skip right away if -d is given, if we have done deterministic fuzzing on
      this entry ourselves (was_fuzzed), or if it has gone through deterministic
@@ -2180,7 +2198,7 @@ havoc_stage:
 
 retry_splicing:
 
-  if (use_splicing && splice_cycle++ < SPLICE_CYCLES &&
+  if (use_splicing && queue && splice_cycle++ < SPLICE_CYCLES &&
       queued_paths > 1 && M2_len > 1) {
 
     struct queue_entry* target;
@@ -2270,7 +2288,7 @@ abandon_entry:
   /* Update pending_not_fuzzed count if we made it through the calibration
      cycle and have not seen this entry before. */
 
-  if (!stop_soon && !queue_cur->cal_failed && !queue_cur->was_fuzzed) {
+  if (!active_task_mode && !stop_soon && !queue_cur->cal_failed && !queue_cur->was_fuzzed) {
     queue_cur->was_fuzzed = 1;
     was_fuzzed_map[get_state_index(target_state_id)][queue_cur->index] = 1;
     pending_not_fuzzed--;

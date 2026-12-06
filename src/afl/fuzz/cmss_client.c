@@ -137,6 +137,17 @@ static ipc_status_t receive_downlink(cmss_client_t *c) {
     } else if (msg->cmd == BOOTSTRAP_ACK) {
       if (msg->request_id > c->next_bootstrap_request) return fail(c, IPC_INVALID);
       ipc_pending_ack(&c->pending, 0, BOOTSTRAP_ACK, msg->request_id);
+    } else if (msg->cmd == SUBMIT_ACK) {
+      if (msg->request_id > c->next_submit_request) return fail(c, IPC_INVALID);
+      ipc_pending_ack(&c->pending, 0, SUBMIT_ACK, msg->request_id);
+    } else if (msg->cmd == SEED_TASK) {
+      if (msg->request_id > c->next_get_seed_request) return fail(c, IPC_INVALID);
+      ipc_pending_ack(&c->pending, 0, SEED_TASK, msg->request_id);
+      if (client_metrics_ready(c)) {
+        __atomic_fetch_add(&c->shada->metrics[c->sid].msg_received, 1u, __ATOMIC_RELEASE);
+      }
+      status = ipc_pending_defer(&c->pending, msg);
+      if (status != IPC_OK) return fail(c, status);
     } else if (msg->cmd == ARGS && msg->request_id == c->config_request) {
       status = config_ack(c); if (status != IPC_OK) return fail(c, status);
     } else if (msg->cmd == SYNC_SEED) {
@@ -204,11 +215,13 @@ ipc_status_t cmss_client_send_seed_at(cmss_client_t *c, const seed_info_t *seed,
 ipc_status_t cmss_client_send_seed(cmss_client_t *c, const seed_info_t *seed) {
   return cmss_client_send_seed_at(c, seed, ipc_now_ms());
 }
-ipc_status_t cmss_client_send_bootstrap_seed(cmss_client_t *c, const cmss_seed_payload_hdr_t *hdr,
-                                             const uint8_t *seed_bytes,
-                                             const cmss_wire_region_t *regions,
-                                             const uint32_t *state_ids) {
-  if (!c || !c->shada || c->sid != 0 || !hdr || !seed_bytes || !regions) {
+static ipc_status_t send_slot_seed(cmss_client_t *c, cmd_t cmd, cmd_t ack_cmd,
+                                   uint64_t *req_counter,
+                                   const cmss_seed_payload_hdr_t *hdr,
+                                   const uint8_t *seed_bytes,
+                                   const cmss_wire_region_t *regions,
+                                   const uint32_t *state_ids) {
+  if (!c || !c->shada || !hdr || !seed_bytes || !regions) {
     return c ? fail(c, IPC_INVALID) : IPC_INVALID;
   }
   if (hdr->total_state_entries && !state_ids) return fail(c, IPC_INVALID);
@@ -234,19 +247,126 @@ ipc_status_t cmss_client_send_bootstrap_seed(cmss_client_t *c, const cmss_seed_p
     off += st_bytes;
   }
   __atomic_thread_fence(__ATOMIC_RELEASE);
-  if (c->next_bootstrap_request == UINT64_MAX) return fail(c, IPC_INVALID);
+  if (*req_counter == UINT64_MAX) return fail(c, IPC_INVALID);
   uint64_t now = ipc_now_ms();
   cmss_slot_ref_t ref = {.payload_len = (uint32_t)total, .reserved = 0};
-  mss_message_t msg = {.cmd = BOOTSTRAP_SEED, .from = c->sid, .to = -1,
-                       .len = (int)sizeof(ref), .request_id = ++c->next_bootstrap_request,
+  mss_message_t msg = {.cmd = cmd, .from = c->sid, .to = -1,
+                       .len = (int)sizeof(ref), .request_id = ++(*req_counter),
                        .created_ms = now, .origin_sid = c->sid};
   memcpy(msg.data, &ref, sizeof(ref));
   if (message_validate(&msg, message_real_length(&msg), c->shada->slave_count) != IPC_OK) {
     return fail(c, IPC_INVALID);
   }
-  ipc_status_t status = ipc_pending_add(&c->pending, 0, &msg, BOOTSTRAP_ACK, now, 0);
+  ipc_status_t status = ipc_pending_add(&c->pending, 0, &msg, ack_cmd, now, 0);
   if (status == IPC_OK) status = ipc_pending_pump(&c->pending, c->shada, true, now);
   return status == IPC_OK ? IPC_OK : fail(c, status);
+}
+
+ipc_status_t cmss_client_send_bootstrap_seed(cmss_client_t *c, const cmss_seed_payload_hdr_t *hdr,
+                                             const uint8_t *seed_bytes,
+                                             const cmss_wire_region_t *regions,
+                                             const uint32_t *state_ids) {
+  if (!c || c->sid != 0) return c ? fail(c, IPC_INVALID) : IPC_INVALID;
+  return send_slot_seed(c, BOOTSTRAP_SEED, BOOTSTRAP_ACK, &c->next_bootstrap_request,
+                        hdr, seed_bytes, regions, state_ids);
+}
+
+ipc_status_t cmss_client_submit_seed(cmss_client_t *c, const cmss_seed_payload_hdr_t *hdr,
+                                     const uint8_t *seed_bytes,
+                                     const cmss_wire_region_t *regions,
+                                     const uint32_t *state_ids) {
+  return send_slot_seed(c, SUBMIT_SEED, SUBMIT_ACK, &c->next_submit_request,
+                        hdr, seed_bytes, regions, state_ids);
+}
+
+ipc_status_t cmss_client_wait_submit_ack(cmss_client_t *c, volatile uint8_t *stop_flag) {
+  return cmss_client_wait_bootstrap_ack(c, stop_flag);
+}
+
+void cmss_seed_task_free(cmss_seed_task_t *task) {
+  if (!task) return;
+  free(task->bytes);
+  free(task->regions);
+  memset(task, 0, sizeof(*task));
+}
+
+ipc_status_t cmss_client_get_seed(cmss_client_t *c, const cmss_get_seed_req_t *req,
+                                  cmss_seed_task_t *task_out, volatile uint8_t *stop_flag) {
+  if (!c || !c->shada || !task_out) return c ? fail(c, IPC_INVALID) : IPC_INVALID;
+  memset(task_out, 0, sizeof(*task_out));
+  if (c->pending.pending_ack_count > 0) return fail(c, IPC_BUSY);
+  if (c->next_get_seed_request == UINT64_MAX) return fail(c, IPC_INVALID);
+  cmss_get_seed_req_t body;
+  if (req) body = *req;
+  else memset(&body, 0, sizeof(body));
+  uint64_t now = ipc_now_ms();
+  uint64_t expected_id = ++c->next_get_seed_request;
+  mss_message_t msg = {.cmd = GET_SEED, .from = c->sid, .to = -1,
+                       .len = (int)sizeof(body), .request_id = expected_id,
+                       .created_ms = now, .origin_sid = c->sid};
+  memcpy(msg.data, &body, sizeof(body));
+  if (message_validate(&msg, message_real_length(&msg), c->shada->slave_count) != IPC_OK) {
+    return fail(c, IPC_INVALID);
+  }
+  ipc_status_t status = ipc_pending_add(&c->pending, 0, &msg, SEED_TASK, now, 0);
+  if (status == IPC_OK) status = ipc_pending_pump(&c->pending, c->shada, true, now);
+  if (status != IPC_OK) return fail(c, status);
+
+  for (;;) {
+    if (c->failed || shared_data_failed(c->shada)) return fail(c, IPC_ERROR);
+    if ((stop_flag && *stop_flag) || __atomic_load_n(&c->shada->stopping, __ATOMIC_ACQUIRE)) {
+      return IPC_STOPPED;
+    }
+    mss_message_t resp;
+    status = cmss_client_try_fetch(c, &resp);
+    if (status == IPC_OK) {
+      if (resp.cmd != SEED_TASK || resp.request_id != expected_id) {
+        continue;
+      }
+      cmss_slot_ref_t ref;
+      memcpy(&ref, resp.data, sizeof(ref));
+      size_t cap = 0;
+      uint8_t *slot = shared_data_downlink_slot(c->shada, c->sid, &cap);
+      if (!slot || ref.payload_len < sizeof(cmss_seed_task_hdr_t) || ref.payload_len > cap) {
+        return fail(c, IPC_INVALID);
+      }
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      cmss_seed_task_hdr_t hdr;
+      memcpy(&hdr, slot, sizeof(hdr));
+      size_t expected_len = 0;
+      if (hdr.magic != CMSS_SEED_TASK_MAGIC ||
+          !cmss_seed_task_total_bytes(hdr.seed_len, hdr.region_count, &expected_len) ||
+          expected_len > ref.payload_len ||
+          hdr.m2_start_region_id >= hdr.region_count ||
+          hdr.m2_region_count == 0 ||
+          hdr.m2_region_count > hdr.region_count - hdr.m2_start_region_id) {
+        return fail(c, IPC_INVALID);
+      }
+      uint8_t *bytes = (uint8_t *)malloc(hdr.seed_len);
+      cmss_wire_region_t *regs = (cmss_wire_region_t *)malloc((size_t)hdr.region_count * sizeof(*regs));
+      if (!bytes || !regs) {
+        free(bytes);
+        free(regs);
+        return fail(c, IPC_ERROR);
+      }
+      memcpy(bytes, slot + sizeof(hdr), hdr.seed_len);
+      memcpy(regs, slot + sizeof(hdr) + hdr.seed_len, (size_t)hdr.region_count * sizeof(*regs));
+      for (uint32_t i = 0; i < hdr.region_count; ++i) {
+        if (regs[i].start_byte < 0 || regs[i].end_byte < regs[i].start_byte ||
+            (uint32_t)regs[i].end_byte >= hdr.seed_len) {
+          free(bytes);
+          free(regs);
+          return fail(c, IPC_INVALID);
+        }
+      }
+      task_out->hdr = hdr;
+      task_out->bytes = bytes;
+      task_out->regions = regs;
+      return IPC_OK;
+    }
+    if (status != IPC_EMPTY) return status;
+    usleep(500);
+  }
 }
 ipc_status_t cmss_client_send_bootstrap_done(cmss_client_t *c, uint32_t initial_seed_count,
                                              uint32_t state_aware, uint32_t state_count) {

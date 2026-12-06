@@ -140,6 +140,7 @@ void update_region_annotations(struct queue_entry* q)
 u8* choose_source_region(u32 *out_len) {
   u8 *out = NULL;
   *out_len = 0;
+  if (!queue || !queued_paths) return NULL;
   struct queue_entry *q = queue;
 
   //randomly select a seed
@@ -381,12 +382,15 @@ void update_state_aware_variables(struct queue_entry *q, u8 dry_run)
   q->unique_state_count = get_unique_state_count(state_sequence, state_count);
 
   if (is_state_sequence_interesting(state_sequence, state_count)) {
-    //Save the current kl_messages to a file which can be used to replay the newly discovered paths on the ipsm
-    u8 *temp_str = state_sequence_to_string(state_sequence, state_count);
-    u8 *fname = alloc_printf("%s/replayable-new-ipsm-paths/id:%s:%s", out_dir, temp_str, dry_run ? basename(q->fname) : "new");
-    save_kl_messages_to_file(kl_messages, fname, 1, messages_sent);
-    ck_free(temp_str);
-    ck_free(fname);
+    bool centralized = (client.shada && client.shada->payload_slot_size > 0);
+    if (!centralized) {
+      //Save the current kl_messages to a file which can be used to replay the newly discovered paths on the ipsm
+      u8 *temp_str = state_sequence_to_string(state_sequence, state_count);
+      u8 *fname = alloc_printf("%s/replayable-new-ipsm-paths/id:%s:%s", out_dir, temp_str, dry_run ? basename(q->fname) : "new");
+      save_kl_messages_to_file(kl_messages, fname, 1, messages_sent);
+      ck_free(temp_str);
+      ck_free(fname);
+    }
 
     //Update the IPSM graph
     if (state_count > 1) {
@@ -484,18 +488,20 @@ void update_state_aware_variables(struct queue_entry *q, u8 dry_run)
       }
     }
 
-    //Update the dot file
-    s32 fd;
-    u8* tmp;
-    tmp = alloc_printf("%s/ipsm.dot", out_dir);
-    fd = open(tmp, O_WRONLY | O_CREAT, 0600);
-    if (fd < 0) {
-      PFATAL("Unable to create %s", tmp);
-    } else {
-      ipsm_dot_file = fdopen(fd, "w");
-      agwrite(ipsm, ipsm_dot_file);
-      close(fileno(ipsm_dot_file));
-      ck_free(tmp);
+    //Update the dot file (legacy non-centralized mode only; centralized mode writes master/ipsm.dot)
+    if (!centralized) {
+      s32 fd;
+      u8* tmp;
+      tmp = alloc_printf("%s/ipsm.dot", out_dir);
+      fd = open(tmp, O_WRONLY | O_CREAT, 0600);
+      if (fd < 0) {
+        PFATAL("Unable to create %s", tmp);
+      } else {
+        ipsm_dot_file = fdopen(fd, "w");
+        agwrite(ipsm, ipsm_dot_file);
+        close(fileno(ipsm_dot_file));
+        ck_free(tmp);
+      }
     }
   }
 

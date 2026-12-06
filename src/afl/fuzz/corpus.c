@@ -16,6 +16,8 @@
 
 #include "internal.h"
 void mark_as_det_done(struct queue_entry* q) {
+  q->passed_det = 1;
+  if (client.shada && client.shada->payload_slot_size > 0) return;
 
   u8* fn = strrchr(q->fname, '/');
   s32 fd;
@@ -27,9 +29,6 @@ void mark_as_det_done(struct queue_entry* q) {
   close(fd);
 
   ck_free(fn);
-
-  q->passed_det = 1;
-
 }
 
 
@@ -37,6 +36,8 @@ void mark_as_det_done(struct queue_entry* q) {
    the files. */
 
 void mark_as_variable(struct queue_entry* q) {
+  q->var_behavior = 1;
+  if (client.shada && client.shada->payload_slot_size > 0) return;
 
   u8 *fn = strrchr(q->fname, '/') + 1, *ldest;
 
@@ -53,9 +54,6 @@ void mark_as_variable(struct queue_entry* q) {
 
   ck_free(ldest);
   ck_free(fn);
-
-  q->var_behavior = 1;
-
 }
 
 
@@ -72,6 +70,7 @@ void mark_as_redundant(struct queue_entry* q, u8 state) {
   }
 
   q->fs_redundant = state;
+  if (client.shada && client.shada->payload_slot_size > 0) return;
 
   fn = strrchr(q->fname, '/');
   fn = alloc_printf("%s/queue/.state/redundant_edges/%s", out_dir, fn + 1);
@@ -168,10 +167,12 @@ void add_to_queue(u8* fname, u32 len, u8 passed_det) {
     q->regions = convert_kl_messages_to_regions(kl_messages, &q->region_count, messages_sent);
   }
 
-  /* save the regions' information to file for debugging purpose */
-  u8 *fn = alloc_printf("%s/regions/%s", out_dir, basename(fname));
-  save_regions_to_file(q->regions, q->region_count, fn);
-  ck_free(fn);
+  /* save the regions' information to file for debugging purpose (legacy mode only) */
+  if (!(client.shada && client.shada->payload_slot_size > 0)) {
+    u8 *fn = alloc_printf("%s/regions/%s", out_dir, basename(fname));
+    save_regions_to_file(q->regions, q->region_count, fn);
+    ck_free(fn);
+  }
 
   last_path_time = get_cur_time();
 
@@ -210,6 +211,12 @@ void destroy_queue(void) {
     q = n;
 
   }
+
+  queue = NULL;
+  queue_cur = NULL;
+  queue_top = NULL;
+  q_prev100 = NULL;
+  memset(top_rated, 0, sizeof(top_rated));
 
 }
 
@@ -733,6 +740,7 @@ void save_auto(void) {
 
   if (!auto_changed) return;
   auto_changed = 0;
+  if (client.shada && client.shada->payload_slot_size > 0) return;
 
   for (i = 0; i < MIN(USE_AUTO_EXTRAS, a_extras_cnt); i++) {
 
@@ -822,25 +830,51 @@ void write_to_testcase(void* mem, u32 len) {
 
 }
 
-static bool publish_bootstrap_seed(struct queue_entry *q, const u8 *use_mem) {
-  if (!client.shada || !client.shada->payload_slot_size || client.sid != 0) return true;
-  if (!q || !use_mem || !q->len || !q->region_count) {
-    log_error("slave 0: invalid bootstrap seed metadata len=%u regions=%u",
-              q ? q->len : 0u, q ? q->region_count : 0u);
-    client.failed = 1;
-    shared_data_fail(client.shada);
+static bool publish_seed_to_master(struct queue_entry *q, const u8 *use_mem, bool is_bootstrap) {
+  if (!client.shada || !client.shada->payload_slot_size) return true;
+  if (is_bootstrap && client.sid != 0) return true;
+  if (!q || !use_mem || !q->len || !q->region_count || q->region_count > CMSS_MAX_SEED_REGIONS) {
+    if (is_bootstrap) {
+      log_error("slave %d: invalid bootstrap seed metadata len=%u regions=%u",
+                client.sid, q ? q->len : 0u, q ? q->region_count : 0u);
+      client.failed = 1;
+      shared_data_fail(client.shada);
+    } else {
+      log_warn("slave %d: skipping runtime seed with unsupported metadata len=%u regions=%u",
+               client.sid, q ? q->len : 0u, q ? q->region_count : 0u);
+    }
     return false;
   }
   u32 total_states = 0;
   for (u32 i = 0; i < q->region_count; ++i) {
     if (q->regions[i].state_count > CMSS_MAX_STATE_ENTRIES - total_states) {
-      log_error("slave 0: bootstrap seed state entries overflow region=%u count=%u",
-                i, q->regions[i].state_count);
-      client.failed = 1;
-      shared_data_fail(client.shada);
+      if (is_bootstrap) {
+        log_error("slave %d: bootstrap seed state entries overflow region=%u count=%u",
+                  client.sid, i, q->regions[i].state_count);
+        client.failed = 1;
+        shared_data_fail(client.shada);
+      } else {
+        log_warn("slave %d: skipping runtime seed with state entries overflow region=%u count=%u",
+                 client.sid, i, q->regions[i].state_count);
+      }
       return false;
     }
     total_states += q->regions[i].state_count;
+  }
+  size_t need_bytes = 0, slot_cap = 0;
+  shared_data_uplink_slot(client.shada, client.sid, &slot_cap);
+  if (!cmss_seed_payload_total_bytes(q->len, q->region_count, total_states, &need_bytes) ||
+      need_bytes > slot_cap) {
+    if (is_bootstrap) {
+      log_error("slave %d: bootstrap seed payload exceeds slot need=%zu cap=%zu",
+                client.sid, need_bytes, slot_cap);
+      client.failed = 1;
+      shared_data_fail(client.shada);
+    } else {
+      log_warn("slave %d: skipping oversized runtime seed payload need=%zu cap=%zu",
+               client.sid, need_bytes, slot_cap);
+    }
+    return false;
   }
   cmss_wire_region_t *wire_regs = (cmss_wire_region_t *)ck_alloc(q->region_count * sizeof(*wire_regs));
   uint32_t *wire_states = total_states ? (uint32_t *)ck_alloc(total_states * sizeof(*wire_states)) : NULL;
@@ -857,7 +891,7 @@ static bool publish_bootstrap_seed(struct queue_entry *q, const u8 *use_mem) {
   cmss_seed_payload_hdr_t hdr;
   memset(&hdr, 0, sizeof(hdr));
   hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
-  hdr.flags = CMSS_SEED_FLAG_INITIAL |
+  hdr.flags = (is_bootstrap ? CMSS_SEED_FLAG_INITIAL : 0u) |
               (q->has_new_cov ? CMSS_SEED_FLAG_NEW_COV : 0u) |
               (q->var_behavior ? CMSS_SEED_FLAG_VAR : 0u);
   hdr.seed_len = q->len;
@@ -874,12 +908,41 @@ static bool publish_bootstrap_seed(struct queue_entry *q, const u8 *use_mem) {
   } else {
     minimize_bits(hdr.trace_mini, trace_bits);
   }
-  ipc_status_t st = cmss_client_send_bootstrap_seed(&client, &hdr, use_mem, wire_regs, wire_states);
-  if (st == IPC_OK) st = cmss_client_wait_bootstrap_ack(&client, &stop_soon);
+  ipc_status_t st = is_bootstrap
+                        ? cmss_client_send_bootstrap_seed(&client, &hdr, use_mem, wire_regs, wire_states)
+                        : cmss_client_submit_seed(&client, &hdr, use_mem, wire_regs, wire_states);
+  if (st == IPC_OK) {
+    st = is_bootstrap
+             ? cmss_client_wait_bootstrap_ack(&client, &stop_soon)
+             : cmss_client_wait_submit_ack(&client, &stop_soon);
+  }
   ck_free(wire_regs);
   if (wire_states) ck_free(wire_states);
   if (st == IPC_STOPPED) { stop_soon = 1; return false; }
   return st == IPC_OK;
+}
+
+static bool publish_bootstrap_seed(struct queue_entry *q, const u8 *use_mem) {
+  return publish_seed_to_master(q, use_mem, true);
+}
+
+static u8 *flatten_kl_messages_buf(klist_t(lms) *msgs, u32 max_msgs, u32 *len_out) {
+  uint64_t total = 0;
+  u32 sent = 0;
+  for (kliter_t(lms) *it = kl_begin(msgs); it != kl_end(msgs) && sent < max_msgs; it = kl_next(it), ++sent) {
+    total += kl_val(it)->msize;
+    if (total > MAX_FILE) return NULL;
+  }
+  if (!total) return NULL;
+  u8 *buf = ck_alloc_nozero((u32)total);
+  u32 off = 0;
+  sent = 0;
+  for (kliter_t(lms) *it = kl_begin(msgs); it != kl_end(msgs) && sent < max_msgs; it = kl_next(it), ++sent) {
+    memcpy(buf + off, kl_val(it)->mdata, kl_val(it)->msize);
+    off += kl_val(it)->msize;
+  }
+  *len_out = (u32)total;
+  return buf;
 }
 
 void perform_dry_run(char** argv) {
@@ -905,9 +968,7 @@ void perform_dry_run(char** argv) {
     if (resuming_fuzz) {
       use_tmout = MAX(exec_tmout + CAL_TMOUT_ADD, exec_tmout * CAL_TMOUT_PERC / 100);
     }
-    u64 t0 = get_cur_time_us();
     u8 fault = run_target(argv, use_tmout);
-    u64 dt = get_cur_time_us() - t0;
     if (stop_soon) { delete_kl_messages(kl_messages); return; }
     if (fault == FAULT_ERROR) {
       delete_kl_messages(kl_messages);
@@ -926,25 +987,12 @@ void perform_dry_run(char** argv) {
       FATAL("Test case '%s' results in a crash", fn);
     }
     if (fault == FAULT_NONE) check_map_coverage();
-    q->exec_us = dt ? dt : 1;
-    q->bitmap_size = count_bytes(trace_bits);
-    q->exec_cksum = hash32(trace_bits, MAP_SIZE, HASH_CONST);
-    total_cal_us += q->exec_us;
-    total_cal_cycles += 1;
-    total_bitmap_size += q->bitmap_size;
-    total_bitmap_entries += 1;
-    update_bitmap_score(q);
-    if (state_aware_mode) {
-      update_state_aware_variables(q, 1);
-    }
-    u8 *fn_replay = alloc_printf("%s/replayable-queue/%s", out_dir, basename(q->fname));
-    save_kl_messages_to_file(kl_messages, fn_replay, 1, messages_sent);
-    ck_free(fn_replay);
     delete_kl_messages(kl_messages);
     if (stop_soon) return;
     ipc_status_t wst = cmss_client_wait_bootstrap_ready(&client, &stop_soon);
     if (wst == IPC_STOPPED) { stop_soon = 1; return; }
     if (wst != IPC_OK) { stop_soon = 1; return; }
+    destroy_queue();
     OKF("Slave %d local probe passed and global bootstrap ready.", client.sid);
     return;
   }
@@ -984,10 +1032,12 @@ void perform_dry_run(char** argv) {
       update_state_aware_variables(q, 1);
     }
 
-    /* save the seed to file for replaying */
-    u8 *fn_replay = alloc_printf("%s/replayable-queue/%s", out_dir, basename(q->fname));
-    save_kl_messages_to_file(kl_messages, fn_replay, 1, messages_sent);
-    ck_free(fn_replay);
+    /* save the seed to file for replaying (legacy mode only) */
+    if (!use_bootstrap) {
+      u8 *fn_replay = alloc_printf("%s/replayable-queue/%s", out_dir, basename(q->fname));
+      save_kl_messages_to_file(kl_messages, fn_replay, 1, messages_sent);
+      ck_free(fn_replay);
+    }
 
     /* AFLNet delete the kl_messages */
     delete_kl_messages(kl_messages);
@@ -1181,6 +1231,7 @@ void perform_dry_run(char** argv) {
       stop_soon = 1;
       return;
     }
+    destroy_queue();
   }
 
   OKF("All test cases processed.");
@@ -1445,10 +1496,90 @@ u8 save_if_interesting(char** argv, void* mem, u32 len, u8 fault) {
     }
 
     if (stop_soon || res != crash_mode) {
+      if (cand.trace_mini) ck_free(cand.trace_mini);
       return 0;
     }
 
     hnb = cand.has_new_cov ? 2 : 1;
+
+    if (client.shada && client.shada->payload_slot_size > 0) {
+      u32 full_len = 0;
+      u8 *raw_buf = flatten_kl_messages_buf(kl_messages, messages_sent, &full_len);
+      if (raw_buf && full_len) {
+        cand.len = full_len;
+        cand.depth = cur_depth + 1;
+        if (cand.depth > max_depth) max_depth = cand.depth;
+        cand.generating_state_id = target_state_id;
+        cand.has_new_cov = (hnb == 2) ? 1 : 0;
+        cand.regions = convert_kl_messages_to_regions(kl_messages, &cand.region_count, messages_sent);
+        if (state_aware_mode && response_buf_size && response_bytes) {
+          unsigned int st_cnt = 0;
+          unsigned int *st_seq = (*extract_response_codes)(response_buf, response_buf_size, &st_cnt);
+          cand.unique_state_count = get_unique_state_count(st_seq, st_cnt);
+          ck_free(st_seq);
+          update_region_annotations(&cand);
+        }
+
+        const u8 *submit_bytes = raw_buf;
+        cmss_adapted_seed_t canon;
+        memset(&canon, 0, sizeof(canon));
+        bool used_canon = false;
+        if (cmss_adapter_mode == CMSS_ADAPTER_LIVE555_RTSP && client.sid > 0 &&
+            __atomic_load_n(&client.shada->slots[0].endpoint_registered, __ATOMIC_ACQUIRE)) {
+          const char *proto = protocol_name ? (const char *)protocol_name
+                                            : (extract_requests == &extract_requests_rtsp ? "RTSP" : NULL);
+          if (cmss_adapt_seed_for_import(client.shada, 0,
+                                         client.shada->slots[0].protocol,
+                                         client.shada->slots[0].host,
+                                         client.shada->slots[0].port,
+                                         raw_buf, full_len, cand.regions, cand.region_count,
+                                         cmss_adapter_mode, proto, &canon, NULL, 0)) {
+            if (canon.region_count == cand.region_count) {
+              for (u32 ri = 0; ri < cand.region_count; ++ri) {
+                canon.regions[ri].state_sequence = cand.regions[ri].state_sequence;
+                canon.regions[ri].state_count = cand.regions[ri].state_count;
+              }
+              region_t *orig_regs = cand.regions;
+              cand.regions = canon.regions;
+              cand.len = canon.len;
+              submit_bytes = canon.bytes;
+              used_canon = true;
+              ck_free(orig_regs);
+            } else {
+              cmss_adapted_seed_free(&canon);
+            }
+          }
+        }
+
+        if (cand.region_count > 0) {
+          if (publish_seed_to_master(&cand, submit_bytes, false)) {
+            cmss_client_record_discovery(&client, 1);
+            queued_paths++;
+            if (hnb == 2) queued_with_cov++;
+            if (cand.var_behavior) queued_variable++;
+            last_path_time = get_cur_time();
+            keeping = 1;
+          } else if (client.failed || shared_data_failed(client.shada)) {
+            stop_soon = 1;
+          }
+        }
+        if (cand.regions) {
+          for (u32 ri = 0; ri < cand.region_count; ++ri) {
+            if (cand.regions[ri].state_sequence) ck_free(cand.regions[ri].state_sequence);
+          }
+          if (used_canon) {
+            canon.regions = NULL;
+            ck_free(cand.regions);
+            cmss_adapted_seed_free(&canon);
+          } else {
+            ck_free(cand.regions);
+          }
+        }
+        ck_free(raw_buf);
+      }
+      if (cand.trace_mini) ck_free(cand.trace_mini);
+      return keeping;
+    }
 
 #ifndef SIMPLE_FILES
 
@@ -2079,43 +2210,47 @@ void setup_dirs_fds(void) {
 
   }
 
-  /* Queue directory for any starting & discovered paths. */
+  bool centralized = (client.shada && client.shada->payload_slot_size > 0);
 
-  tmp = alloc_printf("%s/queue", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+  if (!centralized) {
+    /* Queue directory for any starting & discovered paths. */
 
-  /* Top-level directory for queue metadata used for session
-     resume and related tasks. */
+    tmp = alloc_printf("%s/queue", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
 
-  tmp = alloc_printf("%s/queue/.state/", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+    /* Top-level directory for queue metadata used for session
+       resume and related tasks. */
 
-  /* Directory for flagging queue entries that went through
-     deterministic fuzzing in the past. */
+    tmp = alloc_printf("%s/queue/.state/", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
 
-  tmp = alloc_printf("%s/queue/.state/deterministic_done/", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+    /* Directory for flagging queue entries that went through
+       deterministic fuzzing in the past. */
 
-  /* Directory with the auto-selected dictionary entries. */
+    tmp = alloc_printf("%s/queue/.state/deterministic_done/", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
 
-  tmp = alloc_printf("%s/queue/.state/auto_extras/", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+    /* Directory with the auto-selected dictionary entries. */
 
-  /* The set of paths currently deemed redundant. */
+    tmp = alloc_printf("%s/queue/.state/auto_extras/", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
 
-  tmp = alloc_printf("%s/queue/.state/redundant_edges/", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+    /* The set of paths currently deemed redundant. */
 
-  /* The set of paths showing variable behavior. */
+    tmp = alloc_printf("%s/queue/.state/redundant_edges/", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
 
-  tmp = alloc_printf("%s/queue/.state/variable_behavior/", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+    /* The set of paths showing variable behavior. */
+
+    tmp = alloc_printf("%s/queue/.state/variable_behavior/", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
+  }
 
   /* All recorded crashes. */
 
@@ -2129,23 +2264,25 @@ void setup_dirs_fds(void) {
   if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
   ck_free(tmp);
 
-  /* All files keeping extracted regions -- for debugging purpose. */
+  if (!centralized) {
+    /* All files keeping extracted regions -- for debugging purpose. */
 
-  tmp = alloc_printf("%s/regions", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+    tmp = alloc_printf("%s/regions", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
 
-  /* All recorded new paths exercising the implemented state machine. */
+    /* All recorded new paths exercising the implemented state machine. */
 
-  tmp = alloc_printf("%s/replayable-new-ipsm-paths", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+    tmp = alloc_printf("%s/replayable-new-ipsm-paths", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
 
-  /* All recorded paths in structure files. */
+    /* All recorded paths in structure files. */
 
-  tmp = alloc_printf("%s/replayable-queue", out_dir);
-  if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
-  ck_free(tmp);
+    tmp = alloc_printf("%s/replayable-queue", out_dir);
+    if (mkdir(tmp, 0700)) PFATAL("Unable to create '%s'", tmp);
+    ck_free(tmp);
+  }
 
   /* Generally useful file descriptors. */
 

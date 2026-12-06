@@ -91,6 +91,8 @@ bool shared_data_register_endpoint(shared_data_t *shada, int sid, uint8_t protoc
                                    const char *host, uint16_t port, uint16_t source_port);
 bool shared_data_is_registered_endpoint(const shared_data_t *shada, uint8_t protocol,
                                         const char *host, uint16_t port, int *matched_sid);
+bool shared_data_all_same_endpoint(const shared_data_t *shada, uint8_t protocol,
+                                   const char *host, uint16_t port);
 /* NULL means valid; no queue or semaphore is touched by this check. */
 const char *shared_data_error(const shared_data_t *s, size_t mapped_size,
                               const char *expected_task, bool check_cwd);

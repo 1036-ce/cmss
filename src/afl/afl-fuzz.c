@@ -102,11 +102,14 @@ int main(int argc, char** argv) {
 
   setup_ipsm();
 
+  bool centralized = (client.shada && client.shada->payload_slot_size > 0);
+
   setup_dirs_fds();
   read_testcases();
-  load_auto();
-
-  pivot_inputs();
+  if (!centralized) {
+    load_auto();
+    pivot_inputs();
+  }
 
   if (extras_dir) load_extras(extras_dir);
 
@@ -132,21 +135,128 @@ int main(int argc, char** argv) {
 
   if (stop_soon) goto stop_fuzzing;
 
-  cull_queue();
-
-  show_init_stats();
-
-  seek_to = find_start_position();
-
-  write_stats_file(0, 0, 0);
-  save_auto();
+  if (!centralized) {
+    cull_queue();
+    show_init_stats();
+    seek_to = find_start_position();
+    write_stats_file(0, 0, 0);
+    save_auto();
+  } else {
+    write_stats_file(0, 0, 0);
+  }
 
   if (stop_soon) goto stop_fuzzing;
 
   /* Woop woop woop */
 
+  if (centralized) {
+    log_info("slave %d into fuzzing loop...", client.sid);
+    cmss_get_seed_req_t next_req;
+    memset(&next_req, 0, sizeof(next_req));
+    u32 consecutive_rejects = 0;
+    while (!stop_soon) {
+      cmss_seed_task_t task;
+      ipc_status_t gst = cmss_client_get_seed(&client, &next_req, &task, &stop_soon);
+      if (gst != IPC_OK) {
+        stop_soon = 1;
+        break;
+      }
 
-  if (state_aware_mode) {
+      queued_paths = task.hdr.global_pool_size;
+      queue_cycle = task.hdr.global_queue_cycle;
+      current_entry = task.hdr.seed_id;
+      target_state_id = task.hdr.target_state_id;
+
+      region_t *raw_regs = ck_alloc(task.hdr.region_count * sizeof(region_t));
+      for (u32 ri = 0; ri < task.hdr.region_count; ++ri) {
+        raw_regs[ri].start_byte = task.regions[ri].start_byte;
+        raw_regs[ri].end_byte = task.regions[ri].end_byte;
+        raw_regs[ri].state_sequence = NULL;
+        raw_regs[ri].state_count = 0;
+      }
+      cmss_adapted_seed_t adapted;
+      memset(&adapted, 0, sizeof(adapted));
+      bool same_endpoint_passthrough =
+          shared_data_all_same_endpoint(client.shada, net_protocol, (const char *)net_ip, (uint16_t)net_port) ||
+          (cmss_adapter_mode != CMSS_ADAPTER_LIVE555_RTSP && task.hdr.origin_sid == client.sid);
+      bool ok = false;
+      char reject_reason[256] = {0};
+      if (same_endpoint_passthrough) {
+        adapted.bytes = ck_memdup(task.bytes, task.hdr.seed_len);
+        adapted.len = task.hdr.seed_len;
+        adapted.regions = raw_regs;
+        adapted.region_count = task.hdr.region_count;
+        adapted.rewrites = 0;
+        adapted.source_endpoint_sid = task.hdr.origin_sid;
+        raw_regs = NULL;
+        ok = true;
+      } else {
+        const char *proto = protocol_name ? (const char *)protocol_name
+                                          : (extract_requests == &extract_requests_rtsp ? "RTSP" : NULL);
+        ok = cmss_adapt_seed_for_import(client.shada, client.sid, net_protocol,
+                                        (const char *)net_ip, (uint16_t)net_port,
+                                        task.bytes, task.hdr.seed_len,
+                                        raw_regs, task.hdr.region_count,
+                                        cmss_adapter_mode, proto,
+                                        &adapted, reject_reason, sizeof(reject_reason));
+        ck_free(raw_regs);
+      }
+      if (!ok) {
+        cmss_client_record_reject(&client);
+        log_warn("slave %d: reject seed_task seed_id=%u origin_sid=%d: %s",
+                 client.sid, task.hdr.seed_id, task.hdr.origin_sid,
+                 reject_reason[0] ? reject_reason : "unmigratable seed");
+        next_req.prev_seed_id = task.hdr.seed_id;
+        next_req.prev_target_state_id = task.hdr.target_state_id;
+        next_req.prev_completed = 0;
+        cmss_seed_task_free(&task);
+        if (++consecutive_rejects > 0) usleep(1000);
+        continue;
+      }
+      consecutive_rejects = 0;
+      if (adapted.rewrites > 0) {
+        log_info("slave %d: adapted seed_task seed_id=%u from_sid=%d adapter=%s rewrites=%u endpoint=%s:%u",
+                 client.sid, task.hdr.seed_id, task.hdr.origin_sid,
+                 cmss_adapter_name(), adapted.rewrites,
+                 net_ip ? (const char *)net_ip : "", net_port);
+      }
+
+      struct queue_entry ephemeral;
+      memset(&ephemeral, 0, sizeof(ephemeral));
+      ephemeral.len = adapted.len;
+      ephemeral.depth = task.hdr.depth;
+      ephemeral.exec_cksum = task.hdr.exec_cksum;
+      ephemeral.regions = adapted.regions;
+      ephemeral.region_count = adapted.region_count;
+      ephemeral.passed_det = (task.hdr.flags & CMSS_TASK_FLAG_RUN_DET) ? 0 : 1;
+
+      active_task_bytes = adapted.bytes;
+      active_task_len = adapted.len;
+      active_task_m2_start = task.hdr.m2_start_region_id;
+      active_task_m2_count = task.hdr.m2_region_count;
+      active_task_perf_score = task.hdr.perf_score;
+      active_task_mode = 1;
+      queue_cur = &ephemeral;
+
+      log_info("fuzz_one start");
+      u8 skipped_fuzz = fuzz_one(use_argv);
+      log_info("fuzz_one done");
+      (void)skipped_fuzz;
+
+      queue_cur = NULL;
+      active_task_bytes = NULL;
+      active_task_len = 0;
+      active_task_mode = 0;
+      cmss_adapted_seed_free(&adapted);
+
+      next_req.prev_seed_id = task.hdr.seed_id;
+      next_req.prev_target_state_id = task.hdr.target_state_id;
+      next_req.prev_completed = !stop_soon;
+      cmss_seed_task_free(&task);
+
+      if (!stop_soon && exit_1) stop_soon = 2;
+    }
+  } else if (state_aware_mode) {
 
     if (state_ids_count == 0) {
       PFATAL("No server states have been detected. Server responses are likely empty!");

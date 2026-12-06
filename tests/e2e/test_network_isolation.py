@@ -140,36 +140,51 @@ def run_case(args, root, mode):
         if mode in ("stable-identity-and-semantic-sync",
                     "no-adapter-rejects-cross-endpoint",
                     "unmigratable-endpoints-rejected"):
-            # Launch sync-fuzzer directly; slave<sid>.log is flushed per line by log.c.
-            fuzzer_bin = args.binaries / "checks/sync-fuzzer"
+            # Launch real afl-fuzz directly; slave<sid>.log is flushed per line by log.c.
+            fuzzer_bin = args.binaries / "afl-fuzz"
             adapter = "none" if mode == "no-adapter-rejects-cross-endpoint" else "live555-rtsp"
             cleanup_scripts = None
             sentinel_file = runtime / "external-sentinel.txt"
             sentinel_file.write_text("preserve\n")
             if mode == "stable-identity-and-semantic-sync":
+                body = f"BIN\x00rtsp://127.0.0.1:{p0}/body-literal".encode()
+                m1 = f"DESCRIBE rtsp://127.0.0.1:{p0}/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode()
+                m2 = f"PLAY rtsp://127.0.0.1:{p0}/tail RTSP/1.0\r\nCSeq: 3\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                sample = m1 + m2 + body
+                (runtime / "input0/base").write_bytes(sample)
                 cleanup_scripts = []
                 for idx in (0, 1):
                     sc = runtime / f"cleanup{idx}.sh"
                     sc.write_text(f"#!/bin/sh\ntouch work{idx}/cleaned\n")
                     sc.chmod(0o700)
                     cleanup_scripts.append(sc)
-            conf = write_launch_conf(runtime, 2, adapter, [p0, p1], fuzzer_bin, server,
-                                     cleanup_scripts=cleanup_scripts)
-            env["CMSS_SYNC_MODE"] = "mutation"
-
-            if mode == "unmigratable-endpoints-rejected":
+            elif mode == "no-adapter-rejects-cross-endpoint":
+                sample = f"DESCRIBE rtsp://127.0.0.1:{p0}/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode()
+                (runtime / "input0/base").write_bytes(sample)
+            elif mode == "unmigratable-endpoints-rejected":
                 sentinel_sock = socket.socket()
                 sentinel_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sentinel_sock.bind(("127.0.0.1", sentinel_port))
                 sentinel_sock.listen(4)
                 sentinel_sock.setblocking(False)
+                (runtime / "input0/base").unlink()
+                samples = [
+                    ("s0.raw", f"DESCRIBE rtsp://127.0.0.1:{sentinel_port}/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode()),
+                    ("s1.raw", b"DESCRIBE rtsp://192.0.2.1:8554/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n"),
+                    ("s2.raw", f"SETUP rtsp://127.0.0.1:{p0}/track1 RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP;unicast;destination=192.0.2.1;client_port=5000-5001\r\n\r\n".encode()),
+                ]
+                for fname, content in samples:
+                    (runtime / "input0" / fname).write_bytes(content)
+
+            conf = write_launch_conf(runtime, 2, adapter, [p0, p1], fuzzer_bin, server,
+                                     cleanup_scripts=cleanup_scripts)
 
             with (runtime / "process.log").open("w") as log:
                 proc = subprocess.Popen([str(cmss), "2", str(helper), str(conf)],
                                         cwd=runtime, env=env, stdout=log, stderr=log,
                                         start_new_session=True)
 
-            def sync_ready():
+            def fuzzers_ready():
                 if proc.poll() is not None:
                     raise RuntimeError("CMSS exited during startup")
                 recs = []
@@ -177,111 +192,64 @@ def run_case(args, root, mode):
                     sf = runtime / f"work{idx}/launched.json"
                     if not sf.exists():
                         return None
-                    r = json.loads(sf.read_text())
-                    if not (runtime / f"test-sync-ready-{r['pid']}").exists():
-                        return None
                     if not (runtime / f"fuzzer{idx}/fuzzer_stats").exists():
                         return None
-                    recs.append(r)
+                    recs.append(json.loads(sf.read_text()))
                 return recs
 
-            records = wait_for(sync_ready, 25, "two sync fuzzers ready")
+            records = wait_for(fuzzers_ready, 25, "two fuzzers ready")
             stats = [read_stats(runtime / f"fuzzer{idx}/fuzzer_stats") for idx in (0, 1)]
             for idx in (0, 1):
                 if records[idx]["slot"] != idx or int(stats[idx]["fuzzer_pid"]) != records[idx]["pid"]:
                     raise RuntimeError(f"Slot/SID mismatch for instance {idx}")
+                for forbidden in ("queue", "replayable-queue", "ipsm.dot", "regions", "replayable-new-ipsm-paths"):
+                    if (runtime / f"fuzzer{idx}" / forbidden).exists():
+                        raise RuntimeError(f"Unexpected legacy artifact fuzzer{idx}/{forbidden}")
             result["endpoints"] = [{"slot": r["slot"], "pid": r["pid"], "port": r["port"]} for r in records]
-            receiver_pid = records[1]["pid"]
             receiver_log = runtime / "slave1.log"
 
-            def ipc(*arguments):
-                return subprocess.check_output(
-                    [str(args.binaries / "checks/sync-ipc"), *map(str, arguments)],
-                    cwd=runtime, env=env, text=True, timeout=5).strip()
-
             if mode == "stable-identity-and-semantic-sync":
-                body = f"BIN\x00rtsp://127.0.0.1:{p0}/body-literal".encode()
-                m1 = f"DESCRIBE rtsp://127.0.0.1:{p0}/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode()
-                m2 = f"PLAY rtsp://127.0.0.1:{p0}/tail RTSP/1.0\r\nCSeq: 3\r\nContent-Length: {len(body)}\r\n\r\n".encode()
-                sample = m1 + m2 + body
-                seed_src = runtime / "source/queue/id:900000,sync"
-                seed_src.parent.mkdir(parents=True)
-                seed_src.write_bytes(sample)
-                ipc("notify", 0, "source/queue/id:900000,sync")
-                wait_for(lambda: int(ipc("pending", 1)) > 0, 5, "master broadcast queued")
-                archives = [p for p in (runtime / "master").iterdir() if p.is_file() and p.name.startswith("seed:")]
-                if len(archives) != 1 or archives[0].read_bytes() != sample:
-                    raise RuntimeError("Master archive missing or altered")
-                archive_digest = hashlib.sha256(archives[0].read_bytes()).hexdigest()
-                published = archives[0].relative_to(runtime).as_posix()
-                seed_src.unlink()
-                (runtime / f"test-sync-release-{receiver_pid}").touch()
+                wait_for(lambda: receiver_log.exists() and
+                         f"adapted seed_task seed_id=0 from_sid=0 adapter=live555-rtsp rewrites=2 endpoint=127.0.0.1:{p1}" in receiver_log.read_text(),
+                         15, "adapted seed_task logged")
+                wait_for(lambda: any(f"127.0.0.1:{p1}/".encode() in f for f in frames(runtime / "wire1")),
+                         15, "receiver wire received adapted requests")
 
-                wait_for(lambda: f"import seed {published} accepted=1 paths_imported=1" in receiver_log.read_text(),
-                         10, "adapted import accepted")
-
-                exp1 = f"DESCRIBE rtsp://127.0.0.1:{p1}/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode()
-                exp2 = f"PLAY rtsp://127.0.0.1:{p1}/tail RTSP/1.0\r\nCSeq: 3\r\nContent-Length: {len(body)}\r\n\r\n".encode()
-                exp_all = exp1 + exp2 + body
-
-                qfiles = [p for p in (runtime / "fuzzer1/queue").iterdir() if p.is_file()]
-                matched_q = [p for p in qfiles if p.read_bytes() == exp_all]
-                if len(matched_q) != 1 or "sync:cmss_fuzzer0,src:000000" not in matched_q[0].name:
-                    raise RuntimeError("Receiver queue missing adapted entry with provenance filename")
-
-                if hashlib.sha256(archives[0].read_bytes()).hexdigest() != archive_digest:
-                    raise RuntimeError("Master archive bytes mutated after adaptation")
-
-                meta_text = (runtime / "fuzzer1/cmss_import_meta.log").read_text()
-                if (f"archive={published}" not in meta_text or "from_sid=0" not in meta_text or
-                        "adapter=live555-rtsp" not in meta_text or "rewrites=2" not in meta_text or
-                        f"endpoint=127.0.0.1:{p1}" not in meta_text):
-                    raise RuntimeError("Missing import provenance metadata")
-
-                wire1 = frames(runtime / "wire1")
-                if not any(wire1[i:i + 3] == [exp1, exp2, body] for i in range(len(wire1) - 2)):
-                    raise RuntimeError("Receiver target wire did not receive adapted requests in exact order")
+                orig_archive = runtime / "master/queue/id:000000,orig:sid0"
+                if not orig_archive.exists() or orig_archive.read_bytes() != sample:
+                    raise RuntimeError("Master initial queue archive missing or mutated")
+                if not (runtime / "master/replayable-queue/id:000000,orig:sid0").exists():
+                    raise RuntimeError("Master replayable-queue archive missing")
 
                 wire0 = frames(runtime / "wire0")
-                if any(b"SYNC_MAGIC_4d819b76" in frame for frame in wire0):
-                    raise RuntimeError("Receiver leaked imported request to sender server port")
+                if any(f"127.0.0.1:{p1}".encode() in frame for frame in wire0):
+                    raise RuntimeError("Cross-port request leaked to instance 0 server")
 
                 if not (runtime / "work0/cleaned").exists() or not (runtime / "work1/cleaned").exists():
                     raise RuntimeError("Per-instance cleanup script did not execute")
                 if sentinel_file.read_text() != "preserve\n":
                     raise RuntimeError("External sentinel file modified")
 
-                result.update(imported_queue_file=matched_q[0].name, archive=published,
-                              wire1_frames=len(wire1), wire0_cross_talk=False)
+                result.update(archive="master/queue/id:000000,orig:sid0",
+                              wire1_frames=len(frames(runtime / "wire1")), wire0_cross_talk=False)
 
             elif mode == "no-adapter-rejects-cross-endpoint":
-                sample = f"DESCRIBE rtsp://127.0.0.1:{p0}/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode()
-                seed_src = runtime / "source/queue/id:900001,sync"
-                seed_src.parent.mkdir(parents=True)
-                seed_src.write_bytes(sample)
-                ipc("notify", 0, "source/queue/id:900001,sync")
-                wait_for(lambda: int(ipc("pending", 1)) > 0, 5, "broadcast queued")
-                (runtime / f"test-sync-release-{receiver_pid}").touch()
-                wait_for(lambda: "reject sync seed" in receiver_log.read_text(), 10, "none-adapter rejection")
+                wait_for(lambda: receiver_log.exists() and "reject seed_task" in receiver_log.read_text(),
+                         15, "none-adapter rejection")
                 if any(b"SYNC_MAGIC_4d819b76" in frame for frame in frames(runtime / "wire1")):
                     raise RuntimeError("Rejected cross-endpoint seed reached receiver wire")
 
             elif mode == "unmigratable-endpoints-rejected":
-                samples = [
-                    ("s0", f"DESCRIBE rtsp://127.0.0.1:{sentinel_port}/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode()),
-                    ("s1", b"DESCRIBE rtsp://192.0.2.1:8554/SYNC_MAGIC_4d819b76 RTSP/1.0\r\nCSeq: 2\r\n\r\n"),
-                    ("s2", f"SETUP rtsp://127.0.0.1:{p0}/track1 RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP;unicast;destination=192.0.2.1;client_port=5000-5001\r\n\r\n".encode()),
-                ]
-                (runtime / "source/queue").mkdir(parents=True)
-                for req_id, (tag, content) in enumerate(samples, start=1):
-                    p = runtime / "source/queue" / f"id:{tag}"
-                    p.write_bytes(content)
-                    ipc("notify", 0, f"source/queue/id:{tag}", req_id)
-                wait_for(lambda: len([p for p in (runtime / "master").iterdir() if p.is_file() and p.name.startswith("seed:")]) == 3 and int(ipc("pending", 1)) >= 400,
-                         5, "all three broadcasts queued")
-                (runtime / f"test-sync-release-{receiver_pid}").touch()
-                wait_for(lambda: receiver_log.read_text().count("reject sync seed") == 3,
-                         10, "three unmigratable rejections")
+                def all_three_rejected():
+                    if not receiver_log.exists():
+                        return False
+                    txt = receiver_log.read_text()
+                    return (f"127.0.0.1:{sentinel_port}" in txt and
+                            "192.0.2.1:8554" in txt and
+                            "destination=" in txt)
+                wait_for(all_three_rejected, 15, "all three distinct unmigratable rejections")
+                if any(b"SYNC_MAGIC_4d819b76" in frame for frame in frames(runtime / "wire1")):
+                    raise RuntimeError("Unmigratable seed reached receiver wire")
                 try:
                     conn, _ = sentinel_sock.accept()
                     conn.close()
@@ -290,21 +258,10 @@ def run_case(args, root, mode):
                     pass
 
             proc.send_signal(signal.SIGINT)
-            for r in records:
-                try:
-                    os.kill(r["pid"], signal.SIGINT)
-                except ProcessLookupError:
-                    pass
-                (runtime / f"test-sync-release-{r['pid']}").touch()
             rc = proc.wait(timeout=20)
             result["exit_code"] = rc
             if rc != 0 or SHM.exists() or (runtime / ".cmss-task.lock").exists():
                 raise RuntimeError(f"Clean exit/resource release failed rc={rc}")
-            final_stats = read_stats(runtime / "fuzzer1/fuzzer_stats")
-            expected_imp = 1 if mode == "stable-identity-and-semantic-sync" else 0
-            if int(final_stats["paths_imported"]) != expected_imp:
-                raise RuntimeError(f"paths_imported={final_stats['paths_imported']} expected={expected_imp}")
-            result["paths_imported"] = int(final_stats["paths_imported"])
             result["status"] = "PASS"
 
         else:

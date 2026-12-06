@@ -9,5 +9,9 @@ typedef enum {
   BOOTSTRAP_SEED,
   BOOTSTRAP_DONE,
   BOOTSTRAP_ACK,
+  GET_SEED,
+  SEED_TASK,
+  SUBMIT_SEED,
+  SUBMIT_ACK,
 } cmd_t;
 

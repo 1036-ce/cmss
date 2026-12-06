@@ -235,3 +235,21 @@ bool shared_data_is_registered_endpoint(const shared_data_t *shada, uint8_t prot
   }
   return false;
 }
+
+bool shared_data_all_same_endpoint(const shared_data_t *shada, uint8_t protocol,
+                                   const char *host, uint16_t port) {
+  if (!shada || !host || !host[0] || port == 0 || shada->slave_count < 1 ||
+      shada->slave_count > MAX_PROCESS_CNT) {
+    return false;
+  }
+  int registered = 0;
+  for (int i = 0; i < shada->slave_count; ++i) {
+    const cmss_instance_slot_t *slot = &shada->slots[i];
+    if (!__atomic_load_n(&slot->endpoint_registered, __ATOMIC_ACQUIRE)) continue;
+    ++registered;
+    if (slot->protocol != protocol || slot->port != port || strcmp(slot->host, host) != 0) {
+      return false;
+    }
+  }
+  return registered > 0;
+}

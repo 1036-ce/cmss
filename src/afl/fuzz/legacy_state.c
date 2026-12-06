@@ -29,6 +29,13 @@ u8 *in_dir,                    /* Input directory with test cases  */
           *target_path,               /* Path to target binary            */
           *orig_cmdline;              /* Original command line            */
 
+u8 active_task_mode = 0;
+const u8 *active_task_bytes = NULL;
+u32 active_task_len = 0;
+u32 active_task_m2_start = 0;
+u32 active_task_m2_count = 0;
+u32 active_task_perf_score = 100;
+
 u32 exec_tmout = EXEC_TIMEOUT; /* Configurable exec timeout (ms)   */
 u32 hang_tmout = EXEC_TIMEOUT; /* Timeout used for hang det (ms)   */
 

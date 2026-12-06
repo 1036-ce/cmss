@@ -2356,6 +2356,26 @@ klist_t(lms) *construct_kl_messages(u8* fname, region_t *regions, u32 region_cou
   return kl_messages;
 }
 
+klist_t(lms) *construct_kl_messages_from_mem(const u8 *mem, u32 len, region_t *regions, u32 region_count)
+{
+  klist_t(lms) *kl_messages = kl_init(lms);
+  for (u32 i = 0; i < region_count; i++) {
+    if (regions[i].start_byte < 0 || regions[i].end_byte < regions[i].start_byte ||
+        (u32)regions[i].end_byte >= len) {
+      delete_kl_messages(kl_messages);
+      PFATAL("Invalid in-memory region bounds [%d, %d] for len=%u",
+             regions[i].start_byte, regions[i].end_byte, len);
+    }
+    u32 rlen = (u32)(regions[i].end_byte - regions[i].start_byte + 1);
+    message_t *m = (message_t *) ck_alloc(sizeof(message_t));
+    m->mdata = (char *) ck_alloc(rlen);
+    m->msize = rlen;
+    memcpy(m->mdata, mem + regions[i].start_byte, rlen);
+    *kl_pushp(lms, kl_messages) = m;
+  }
+  return kl_messages;
+}
+
 void delete_kl_messages(klist_t(lms) *kl_messages)
 {
   /* Free all messages in the list before destroying the list itself */

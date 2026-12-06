@@ -247,7 +247,231 @@ static bool write_ipsm_dot(const std::set<uint32_t> &states,
   return true;
 }
 
-static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &msg) {
+static uint32_t master_rng_next(uint64_t *state, uint32_t limit) {
+  if (limit <= 1) return 0;
+  uint64_t x = *state ? *state : 0x9e3779b97f4a7c15ULL;
+  x ^= x >> 12;
+  x ^= x << 25;
+  x ^= x >> 27;
+  *state = x;
+  return static_cast<uint32_t>((x * 2685821657736338717ULL) % limit);
+}
+
+static bool compute_m2_for_seed(const cmss_global_seed_t &seed, bool state_aware,
+                                uint32_t target_state_id, uint64_t *rng_state,
+                                uint32_t *m2_start_out, uint32_t *m2_count_out) {
+  uint32_t total_region = static_cast<uint32_t>(seed.regions.size());
+  if (!total_region) return false;
+  uint32_t m2_start = 0, m2_count = 0;
+  if (state_aware) {
+    if (target_state_id == 0) {
+      m2_start = 0;
+      uint32_t first_sc = seed.regions[0].state_count;
+      for (uint32_t i = 0; i < total_region; ++i) {
+        if (seed.regions[i].state_count != first_sc) break;
+        ++m2_count;
+      }
+      if (!m2_count) return false;
+    } else {
+      for (uint32_t i = 0; i < total_region; ++i) {
+        uint32_t sc = seed.regions[i].state_count;
+        if (sc == 0) return false;
+        uint32_t reachable = seed.state_ids[seed.regions[i].state_offset + sc - 1];
+        ++m2_start;
+        if (reachable == target_state_id) break;
+      }
+      if (m2_start >= total_region) return false;
+      uint32_t start_sc = seed.regions[m2_start].state_count;
+      for (uint32_t i = m2_start; i < total_region; ++i) {
+        if (seed.regions[i].state_count != start_sc) break;
+        ++m2_count;
+      }
+      if (!m2_count) return false;
+    }
+  } else {
+    m2_start = master_rng_next(rng_state, total_region);
+    m2_count = master_rng_next(rng_state, total_region - m2_start);
+    if (!m2_count) m2_count = 1;
+  }
+  *m2_start_out = m2_start;
+  *m2_count_out = m2_count;
+  return true;
+}
+
+static uint32_t compute_perf_score(master_session &sess, cmss_global_seed_t &seed) {
+  uint32_t avg_exec_us = sess.global_total_cal_cycles
+                             ? static_cast<uint32_t>(sess.global_total_cal_us / sess.global_total_cal_cycles)
+                             : 1000u;
+  uint32_t avg_bitmap_size = sess.global_total_bitmap_entries
+                                 ? static_cast<uint32_t>(sess.global_total_bitmap_size / sess.global_total_bitmap_entries)
+                                 : 1u;
+  uint32_t perf_score = 100u;
+  uint64_t exec_us = seed.exec_us ? seed.exec_us : 1u;
+  if (exec_us * 0.1 > avg_exec_us) perf_score = 10;
+  else if (exec_us * 0.25 > avg_exec_us) perf_score = 25;
+  else if (exec_us * 0.5 > avg_exec_us) perf_score = 50;
+  else if (exec_us * 0.75 > avg_exec_us) perf_score = 75;
+  else if (exec_us * 4 < avg_exec_us) perf_score = 300;
+  else if (exec_us * 3 < avg_exec_us) perf_score = 200;
+  else if (exec_us * 2 < avg_exec_us) perf_score = 150;
+
+  if (seed.bitmap_size * 0.3 > avg_bitmap_size) perf_score *= 3;
+  else if (seed.bitmap_size * 0.5 > avg_bitmap_size) perf_score *= 2;
+  else if (seed.bitmap_size * 0.75 > avg_bitmap_size) perf_score = perf_score * 3 / 2;
+  else if (seed.bitmap_size * 3 < avg_bitmap_size) perf_score = perf_score / 4;
+  else if (seed.bitmap_size * 2 < avg_bitmap_size) perf_score = perf_score / 2;
+  else if (seed.bitmap_size * 1.5 < avg_bitmap_size) perf_score = perf_score * 3 / 4;
+
+  if (seed.handicap >= 4) {
+    perf_score *= 4;
+    seed.handicap -= 4;
+  } else if (seed.handicap) {
+    perf_score *= 2;
+    seed.handicap--;
+  }
+
+  switch (seed.depth) {
+    case 0 ... 3: break;
+    case 4 ... 7: perf_score *= 2; break;
+    case 8 ... 13: perf_score *= 3; break;
+    case 14 ... 25: perf_score *= 4; break;
+    default: perf_score *= 5; break;
+  }
+  if (perf_score > 1600u) perf_score = 1600u;
+  if (perf_score < 10u) perf_score = 10u;
+  return perf_score;
+}
+
+static ipc_status_t send_seed_task_msg(master_session &sess, int sid, uint64_t req_id,
+                                       const cmss_slot_ref_t &ref) {
+  mss_message_t resp{};
+  resp.cmd = SEED_TASK;
+  resp.from = -1;
+  resp.to = sid;
+  resp.request_id = req_id;
+  resp.origin_sid = -1;
+  resp.len = sizeof(ref);
+  memcpy(resp.data, &ref, sizeof(ref));
+  uint64_t now = ipc_now_ms();
+  resp.created_ms = now;
+  resp.master_done_ms = now;
+  ipc_status_t st = ipc_pending_add(&sess.pending, sid, &resp, HELLO, now, 0);
+  if (st == IPC_OK) st = ipc_pending_pump(&sess.pending, sess.shared, false, now);
+  return st;
+}
+
+static ipc_status_t handle_get_seed(master_session &sess, const mss_message_t &msg) {
+  if (sess.global_pool.empty()) {
+    log_error("master: GET_SEED from=%d with empty global pool", msg.from);
+    return IPC_INVALID;
+  }
+  bool use_state_aware = (sess.state_aware_mode != 0 && !sess.state_order.empty());
+  uint32_t chosen_state = 0;
+  size_t chosen_idx = 0;
+  uint32_t m2_start = 0, m2_count = 0;
+  bool found = false;
+
+  if (use_state_aware) {
+    size_t max_tries = std::max<size_t>(sess.state_order.size() * 2u, 16u);
+    for (size_t attempt = 0; attempt < max_tries && !found; ++attempt) {
+      uint32_t st_id = 0;
+      if (sess.state_selection_algo == 1) {
+        st_id = sess.state_order[master_rng_next(&sess.rng_state, static_cast<uint32_t>(sess.state_order.size()))];
+      } else {
+        st_id = sess.state_order[sess.rr_state_cursor % sess.state_order.size()];
+        ++sess.rr_state_cursor;
+      }
+      auto it = sess.state_seeds.find(st_id);
+      if (it == sess.state_seeds.end() || it->second.empty()) continue;
+      const auto &candidates = it->second;
+      size_t pick = 0;
+      if (sess.seed_selection_algo == 1) {
+        pick = candidates[master_rng_next(&sess.rng_state, static_cast<uint32_t>(candidates.size()))];
+      } else {
+        size_t &cur = sess.rr_seed_cursor[st_id];
+        pick = candidates[cur % candidates.size()];
+        ++cur;
+      }
+      if (compute_m2_for_seed(sess.global_pool[pick], true, st_id, &sess.rng_state,
+                              &m2_start, &m2_count)) {
+        chosen_state = st_id;
+        chosen_idx = pick;
+        found = true;
+      }
+    }
+    /* Safety fallback: scan pool with target_state_id = 0 so we never return an invalid M2. */
+    for (size_t i = 0; i < sess.global_pool.size() && !found; ++i) {
+      if (compute_m2_for_seed(sess.global_pool[i], true, 0, &sess.rng_state,
+                              &m2_start, &m2_count)) {
+        chosen_state = 0;
+        chosen_idx = i;
+        found = true;
+      }
+    }
+  } else {
+    chosen_idx = sess.non_state_cursor % sess.global_pool.size();
+    ++sess.non_state_cursor;
+    if (sess.non_state_cursor >= sess.global_pool.size()) {
+      sess.non_state_cursor = 0;
+      ++sess.global_queue_cycle;
+    }
+    chosen_state = 0;
+    found = compute_m2_for_seed(sess.global_pool[chosen_idx], false, 0, &sess.rng_state,
+                                &m2_start, &m2_count);
+  }
+
+  if (!found) {
+    log_error("master: failed to find valid M2 seed for slave %d", msg.from);
+    return IPC_INVALID;
+  }
+
+  auto &seed = sess.global_pool[chosen_idx];
+  size_t total_bytes = 0;
+  if (!cmss_seed_task_total_bytes(static_cast<uint32_t>(seed.bytes.size()),
+                                  static_cast<uint32_t>(seed.regions.size()), &total_bytes)) {
+    return IPC_INVALID;
+  }
+  size_t cap = 0;
+  uint8_t *slot = shared_data_downlink_slot(sess.shared, msg.from, &cap);
+  if (!slot || total_bytes > cap) {
+    log_error("master: seed task exceeds downlink slot slave=%d need=%zu cap=%zu",
+              msg.from, total_bytes, cap);
+    return IPC_INVALID;
+  }
+
+  cmss_seed_task_hdr_t hdr{};
+  hdr.magic = CMSS_SEED_TASK_MAGIC;
+  hdr.flags = (use_state_aware ? CMSS_TASK_FLAG_STATE_AWARE : 0u);
+  hdr.seed_id = seed.id;
+  hdr.origin_sid = seed.origin_sid;
+  hdr.target_state_id = chosen_state;
+  hdr.m2_start_region_id = m2_start;
+  hdr.m2_region_count = m2_count;
+  hdr.perf_score = compute_perf_score(sess, seed);
+  hdr.depth = seed.depth;
+  hdr.exec_cksum = seed.exec_cksum;
+  hdr.seed_len = static_cast<uint32_t>(seed.bytes.size());
+  hdr.region_count = static_cast<uint32_t>(seed.regions.size());
+  hdr.donor_region_count = 0;
+  hdr.splice_donor_count = 0;
+  hdr.global_pool_size = static_cast<uint32_t>(sess.global_pool.size());
+  hdr.global_queue_cycle = sess.global_queue_cycle;
+
+  size_t off = 0;
+  memcpy(slot + off, &hdr, sizeof(hdr));
+  off += sizeof(hdr);
+  memcpy(slot + off, seed.bytes.data(), seed.bytes.size());
+  off += seed.bytes.size();
+  memcpy(slot + off, seed.regions.data(), seed.regions.size() * sizeof(cmss_wire_region_t));
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+
+  cmss_slot_ref_t ref{static_cast<uint32_t>(total_bytes), 0};
+  sess.last_task_ref[msg.from] = ref;
+  ++sess.seed_tasks_dispatched;
+  return send_seed_task_msg(sess, msg.from, msg.request_id, ref);
+}
+
+static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &msg, cmd_t ack_cmd) {
   cmss_slot_ref_t ref{};
   memcpy(&ref, msg.data, sizeof(ref));
   size_t cap = 0;
@@ -291,7 +515,7 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
   std::string digest = get_sha512_str(reinterpret_cast<const char *>(seed_ptr), hdr.seed_len);
   if (sess.global_pool_hashes.count(digest)) {
     ++sess.seeds_deduped;
-    return acknowledge_cmd(sess.shared, msg.from, BOOTSTRAP_ACK, msg.request_id, &sess.pending);
+    return acknowledge_cmd(sess.shared, msg.from, ack_cmd, msg.request_id, &sess.pending);
   }
 
   cmss_global_seed_t entry{};
@@ -303,6 +527,7 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
   entry.bitmap_size = hdr.bitmap_size;
   entry.exec_cksum = hdr.exec_cksum;
   entry.depth = hdr.depth;
+  entry.handicap = (sess.global_queue_cycle > 1) ? (sess.global_queue_cycle - 1) : 0;
   entry.exec_us = hdr.exec_us;
   entry.bytes.assign(seed_ptr, seed_ptr + hdr.seed_len);
   entry.regions = std::move(regions);
@@ -318,7 +543,8 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
   }
 
   char suffix[64];
-  snprintf(suffix, sizeof(suffix), "id:%06u,orig:sid%d", entry.id, msg.from);
+  snprintf(suffix, sizeof(suffix), "id:%06u,%s:sid%d", entry.id,
+           ack_cmd == BOOTSTRAP_ACK ? "orig" : "src", msg.from);
   entry.queue_path = qdir + "/" + suffix;
   entry.replayable_path = rqdir + "/" + suffix;
 
@@ -337,26 +563,52 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
     return IPC_ERROR;
   }
 
+  size_t pool_idx = sess.global_pool.size();
+  std::set<uint32_t> next_states = sess.global_states;
+  std::set<std::pair<uint32_t, uint32_t>> next_edges = sess.global_ipsm_edges;
+  std::vector<uint32_t> added_states;
+  std::unordered_set<uint32_t> seed_states;
   bool graph_changed = false;
   for (const auto &r : entry.regions) {
     if (r.state_count <= 1) continue;
     for (uint32_t k = 0; k < r.state_count; ++k) {
       uint32_t cur = entry.state_ids[r.state_offset + k];
-      if (sess.global_states.insert(cur).second) graph_changed = true;
+      if (next_states.insert(cur).second) {
+        added_states.push_back(cur);
+        graph_changed = true;
+      }
+      seed_states.insert(cur);
       if (k > 0) {
         uint32_t prev = entry.state_ids[r.state_offset + k - 1];
-        if (sess.global_ipsm_edges.insert({prev, cur}).second) graph_changed = true;
+        if (next_edges.insert({prev, cur}).second) graph_changed = true;
       }
     }
   }
-  if (graph_changed && !write_ipsm_dot(sess.global_states, sess.global_ipsm_edges)) {
+  if (graph_changed && !write_ipsm_dot(next_states, next_edges)) {
+    unlink(entry.queue_path.c_str());
+    unlink(entry.replayable_path.c_str());
     return IPC_ERROR;
   }
+
+  /* Commit in-memory state only after all disk writes have succeeded. */
+  sess.global_states = std::move(next_states);
+  sess.global_ipsm_edges = std::move(next_edges);
+  for (uint32_t st : added_states) {
+    sess.state_order.push_back(st);
+  }
+  for (uint32_t st : seed_states) {
+    sess.state_seeds[st].push_back(pool_idx);
+  }
+
+  sess.global_total_cal_us += entry.exec_us ? entry.exec_us : 1u;
+  sess.global_total_cal_cycles += 1u;
+  sess.global_total_bitmap_size += entry.bitmap_size ? entry.bitmap_size : 1u;
+  sess.global_total_bitmap_entries += 1u;
 
   sess.global_pool_hashes.insert(std::move(digest));
   sess.global_pool.push_back(std::move(entry));
   ++sess.seeds_archived;
-  return acknowledge_cmd(sess.shared, msg.from, BOOTSTRAP_ACK, msg.request_id, &sess.pending);
+  return acknowledge_cmd(sess.shared, msg.from, ack_cmd, msg.request_id, &sess.pending);
 }
 
 ipc_status_t master_sync_seed_handler(
@@ -451,6 +703,11 @@ ipc_status_t master_try_fetch(msg_queue_t* msg_que, mss_message_t* msg, int coun
 
 master_session::master_session(shared_data_t *s) : shared(s) {
   ipc_pending_init(&pending, CMSS_PENDING_BUDGET, CMSS_REQUEST_TIMEOUT_MS);
+  args_t defaults = args_common(0);
+  state_aware_mode = defaults.state_aware_mode;
+  state_selection_algo = defaults.state_selection_algo;
+  seed_selection_algo = defaults.seed_selection_algo;
+  skip_deterministic = defaults.skip_deterministic;
 }
 master_session::~master_session() { ipc_pending_clear(&pending); }
 ipc_status_t master_session::start() {
@@ -524,7 +781,7 @@ ipc_status_t master_session::service(bool *did_work) {
         return IPC_INVALID;
       } else {
         ++seeds_received;
-        status = ingest_slot_seed(*this, msg);
+        status = ingest_slot_seed(*this, msg, BOOTSTRAP_ACK);
         if (status == IPC_OK) bootstrap_accepted = msg.request_id;
         else ++seeds_failed;
       }
@@ -545,11 +802,35 @@ ipc_status_t master_session::service(bool *did_work) {
           shared_data_fail(shared);
           return IPC_INVALID;
         }
+        state_aware_mode = done.state_aware ? 1 : 0;
         bootstrap_accepted = msg.request_id;
         shared_data_set_bootstrap_state(shared, CMSS_BOOTSTRAP_READY);
         log_info("master: bootstrap ready pool=%zu states=%zu edges=%zu",
                  global_pool.size(), global_states.size(), global_ipsm_edges.size());
         status = acknowledge_cmd(shared, 0, BOOTSTRAP_ACK, msg.request_id, &pending);
+      }
+      if (status != IPC_OK) return status;
+    } else if (msg.cmd == SUBMIT_SEED && configured[msg.from]) {
+      if (msg.request_id <= submit_accepted[msg.from]) {
+        status = acknowledge_cmd(shared, msg.from, SUBMIT_ACK, msg.request_id, &pending);
+      } else if (msg.request_id != submit_accepted[msg.from] + 1) {
+        return IPC_INVALID;
+      } else {
+        ++seeds_received;
+        status = ingest_slot_seed(*this, msg, SUBMIT_ACK);
+        if (status == IPC_OK) submit_accepted[msg.from] = msg.request_id;
+        else ++seeds_failed;
+      }
+      if (status != IPC_OK) return status;
+    } else if (msg.cmd == GET_SEED && configured[msg.from]) {
+      ++get_seed_requests;
+      if (msg.request_id <= get_seed_accepted[msg.from]) {
+        status = send_seed_task_msg(*this, msg.from, msg.request_id, last_task_ref[msg.from]);
+      } else if (msg.request_id != get_seed_accepted[msg.from] + 1) {
+        return IPC_INVALID;
+      } else {
+        status = handle_get_seed(*this, msg);
+        if (status == IPC_OK) get_seed_accepted[msg.from] = msg.request_id;
       }
       if (status != IPC_OK) return status;
     } else return IPC_INVALID;

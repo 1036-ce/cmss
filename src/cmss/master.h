@@ -63,6 +63,7 @@ struct cmss_global_seed_t {
   uint32_t bitmap_size = 0;
   uint32_t exec_cksum = 0;
   uint32_t depth = 0;
+  uint32_t handicap = 0;
   uint64_t exec_us = 0;
   std::vector<uint8_t> bytes;
   std::vector<cmss_wire_region_t> regions;
@@ -79,10 +80,29 @@ struct master_session {
   std::vector<cmss_global_seed_t> global_pool;
   std::unordered_set<std::string> global_pool_hashes;
   std::set<uint32_t> global_states;
+  std::vector<uint32_t> state_order;
+  std::unordered_map<uint32_t, std::vector<size_t>> state_seeds;
+  std::unordered_map<uint32_t, size_t> rr_seed_cursor;
   std::set<std::pair<uint32_t, uint32_t>> global_ipsm_edges;
+  int state_aware_mode = 1;
+  int state_selection_algo = 2; /* 1=RANDOM, 2=ROUND_ROBIN, 3=FAVOR */
+  int seed_selection_algo = 2;  /* 1=RANDOM, 2=ROUND_ROBIN, 3=FAVOR */
+  int skip_deterministic = 1;
+  uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
+  size_t rr_state_cursor = 0;
+  size_t non_state_cursor = 0;
+  uint32_t global_queue_cycle = 1;
+  uint64_t global_total_cal_us = 0;
+  uint64_t global_total_cal_cycles = 0;
+  uint64_t global_total_bitmap_size = 0;
+  uint64_t global_total_bitmap_entries = 0;
   uint64_t accepted[MAX_PROCESS_CNT]{}, bootstrap_accepted = 0, busy_since = 0;
+  uint64_t submit_accepted[MAX_PROCESS_CNT]{};
+  uint64_t get_seed_accepted[MAX_PROCESS_CNT]{};
+  cmss_slot_ref_t last_task_ref[MAX_PROCESS_CNT]{};
   uint64_t uplink_received = 0, seeds_received = 0, seeds_archived = 0;
   uint64_t seeds_deduped = 0, seeds_failed = 0, downlink_broadcasts = 0;
+  uint64_t get_seed_requests = 0, seed_tasks_dispatched = 0;
   uint64_t master_proc_count = 0, master_proc_sum_ms = 0, master_proc_max_ms = 0;
   uint64_t uplink_delay_count = 0, uplink_delay_sum_ms = 0, uplink_delay_max_ms = 0;
   bool configured[MAX_PROCESS_CNT]{};

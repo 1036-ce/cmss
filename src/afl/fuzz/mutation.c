@@ -137,22 +137,17 @@ u8 common_fuzz_stuff_orig(char** argv, u8* out_buf, u32 len) {
   /* queued_discovered += save_if_interesting(argv, out_buf, len, fault); */
   u8 is_interesting = save_if_interesting(argv, out_buf, len, fault);
 
-  // if update global coverage map success, then sync this seed
+  // save_if_interesting already atomically claimed new bits in shared cvg_map
   if (is_interesting) {
     uint64_t discovered_ms = ipc_now_ms();
     cmss_client_record_discovery(&client, is_interesting);
-    if (cmss_client_update_coverage(&client, virgin_bits)) {
-      seed_info_t seed_info;
-      seed_info_set_file_name((char *)queue_top->fname, strlen((char *)queue_top->fname), &seed_info);
-      if (cmss_client_send_seed_at(&client, &seed_info, discovered_ms) != IPC_OK) {
-        stop_soon = 1; return 1;
-      }
-      log_info("slave %d: send SYNC_SEED to master request=%llu send_file_name=%s",
-               client.sid, (unsigned long long)client.next_request, seed_info.seed_file_name);
+    seed_info_t seed_info;
+    seed_info_set_file_name((char *)queue_top->fname, strlen((char *)queue_top->fname), &seed_info);
+    if (cmss_client_send_seed_at(&client, &seed_info, discovered_ms) != IPC_OK) {
+      stop_soon = 1; return 1;
     }
-    else {
-      log_info("slave %d: current virgin_bits can not update global coverage map", client.sid);
-    }
+    log_info("slave %d: send SYNC_SEED to master request=%llu send_file_name=%s",
+             client.sid, (unsigned long long)client.next_request, seed_info.seed_file_name);
   }
   queued_discovered += is_interesting;
 
@@ -673,12 +668,6 @@ AFLNET_REGIONS_SELECTION:;
      testing in earlier, resumed runs (passed_det). */
 
   if (skip_deterministic || queue_cur->was_fuzzed || queue_cur->passed_det)
-    goto havoc_stage;
-
-  /* Skip deterministic fuzzing if exec path checksum puts this out of scope
-     for this master instance. */
-
-  if (master_max && (queue_cur->exec_cksum % master_max) != master_id - 1)
     goto havoc_stage;
 
   doing_det = 1;

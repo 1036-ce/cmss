@@ -146,7 +146,43 @@ int main(int argc, char **argv) {
   sentinel->mdata = (char *)ck_memdup("KEEP", 4); sentinel->msize = 4;
   *kl_pushp(lms, outer) = sentinel;
   kl_messages = outer; M2_prev = NULL; M2_next = kl_end(outer);
-  if (!strcmp(argv[3], "outbound")) {
+  if (!strcmp(argv[3], "claim-guard")) {
+    max_seed_region_count = 2;
+    /* A) Successful discovery claims shared cvg_map and never writes local fuzz_bitmap. */
+    CHECK(!common_fuzz_stuff(target, (u8 *)sample, sizeof(sample) - 1));
+    CHECK(queued_paths == 1);
+    u32 covered_after_first = cvg_map_count_non_255(client.cvg_map);
+    CHECK(covered_after_first > 0);
+    stats_ctx.last_stats_ms = 0;
+    show_stats();
+    CHECK(access("out/fuzz_bitmap", F_OK) != 0 && errno == ENOENT);
+    mss_message_t sent; int length;
+    CHECK(msg_queue_try_get_msg(client.msg_que, (char *)&sent, sizeof(sent), &length) == IPC_OK);
+
+    /* B) Re-running identical coverage when shared cvg_map already cleared suppresses upload. */
+    CHECK(!common_fuzz_stuff(target, (u8 *)sample, sizeof(sample) - 1));
+    CHECK(queued_paths == 1);
+    CHECK(msg_queue_try_get_msg(client.msg_que, (char *)&sent, sizeof(sent), &length) == IPC_EMPTY);
+
+    /* C) Aborted calibration must leave shared cvg_map untouched and not enqueue. */
+    u32 untouched = 0;
+    while (untouched < MAP_SIZE && cvg_map_get(client.cvg_map, (int)untouched) != 0xff) {
+      ++untouched;
+    }
+    CHECK(untouched < MAP_SIZE);
+    memset(trace_bits, 0, MAP_SIZE);
+    trace_bits[untouched] = 1;
+    messages_sent = 1;
+    cleanup_script = (u8 *)"kill -INT $PPID";
+    u8 kept = save_if_interesting(target, (u8 *)sample, sizeof(sample) - 1, FAULT_NONE);
+    CHECK(kept == 0);
+    CHECK(stop_soon != 0);
+    CHECK(queued_paths == 1);
+    CHECK(cvg_map_count_non_255(client.cvg_map) == covered_after_first);
+    CHECK(cvg_map_get(client.cvg_map, (int)untouched) == 0xff);
+    cleanup_script = NULL;
+    puts("PASS: calibrate-before-claim preserves cvg_map on abort, claims on success, suppresses dupes, no fuzz_bitmap");
+  } else if (!strcmp(argv[3], "outbound")) {
     max_seed_region_count = 2;
     CHECK(!common_fuzz_stuff(target, (u8 *)sample, sizeof(sample)-1));
     mss_message_t sent; int length;

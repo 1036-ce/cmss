@@ -580,6 +580,7 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
                          u32 handicap, u8 from_queue) {
 
   static u8 first_trace[MAP_SIZE];
+  static u8 cal_trace[MAP_SIZE];
 
   u8  fault = 0, new_bits = 0, var_detected = 0,
       first_run = (q->exec_cksum == 0);
@@ -613,6 +614,9 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
 
   if (q->exec_cksum) {
     memcpy(first_trace, trace_bits, MAP_SIZE);
+    memcpy(cal_trace, trace_bits, MAP_SIZE);
+  } else {
+    memset(cal_trace, 0, MAP_SIZE);
   }
 
   start_us = get_cur_time_us();
@@ -641,14 +645,13 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
       goto abort_calibration;
     }
 
+    for (u32 i = 0; i < MAP_SIZE; i++) {
+      cal_trace[i] |= trace_bits[i];
+    }
+
     cksum = hash32(trace_bits, MAP_SIZE, HASH_CONST);
 
     if (q->exec_cksum != cksum) {
-
-      u8 hnb = has_new_bits(virgin_bits);
-      if (hnb > new_bits) {
-        new_bits = hnb;
-      }
 
       if (q->exec_cksum) {
 
@@ -694,13 +697,19 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
   total_bitmap_size += q->bitmap_size;
   total_bitmap_entries++;
 
-  update_bitmap_score(q);
+  if (!dumb_mode) {
+    new_bits = cmss_client_claim_coverage(&client, cal_trace);
+  }
+
+  if (q->fname) {
+    update_bitmap_score(q);
+  }
 
   /* If this case didn't result in new output from the instrumentation, tell
      parent. This is a non-critical problem, but something to warn the user
      about. */
 
-  if (!dumb_mode && first_run && !fault && !new_bits) {
+  if (!dumb_mode && !fault && !new_bits) {
     fault = FAULT_NOBITS;
   }
 
@@ -708,7 +717,7 @@ abort_calibration:
 
   if (new_bits == 2 && !q->has_new_cov) {
     q->has_new_cov = 1;
-    queued_with_cov++;
+    if (q->fname) queued_with_cov++;
   }
 
   /* Mark variable paths. */
@@ -718,8 +727,12 @@ abort_calibration:
     var_byte_count = count_bytes(var_bytes);
 
     if (!q->var_behavior) {
-      mark_as_variable(q);
-      queued_variable++;
+      if (q->fname) {
+        mark_as_variable(q);
+        queued_variable++;
+      } else {
+        q->var_behavior = 1;
+      }
     }
 
   }

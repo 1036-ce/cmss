@@ -15,40 +15,22 @@
 */
 
 #include "internal.h"
-void write_bitmap(void) {
-
-  u8* fname;
-  s32 fd;
-
-  if (!bitmap_changed) {
-    return;
-  }
-  bitmap_changed = 0;
-
-  fname = alloc_printf("%s/fuzz_bitmap", out_dir);
-  fd = open(fname, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-
-  if (fd < 0) PFATAL("Unable to open '%s'", fname);
-
-  ck_write(fd, virgin_bits, MAP_SIZE, fname);
-
-  close(fd);
-  ck_free(fname);
-
-}
-
-
 /* Read bitmap from file. This is for the -B option again. */
 
 void read_bitmap(u8* fname) {
 
   s32 fd = open(fname, O_RDONLY);
+  u8 buf[MAP_SIZE];
 
   if (fd < 0) PFATAL("Unable to open '%s'", fname);
 
-  ck_read(fd, virgin_bits, MAP_SIZE, fname);
+  ck_read(fd, buf, MAP_SIZE, fname);
 
   close(fd);
+
+  if (client.cvg_map) {
+    slave_update_cvg_map(client.cvg_map, buf);
+  }
 
 }
 
@@ -126,10 +108,6 @@ u8 has_new_bits(u8* virgin_map) {
     current++;
     virgin++;
 
-  }
-
-  if (ret && virgin_map == virgin_bits) {
-    bitmap_changed = 1;
   }
 
   return ret;
@@ -554,15 +532,11 @@ void cull_queue(void) {
 }
 
 
-/* Configure shared memory and virgin_bits. This is called at startup. */
+/* Configure shared memory and fault bitmaps. This is called at startup. */
 
 void setup_shm(void) {
 
   u8* shm_str;
-
-  if (!in_bitmap) {
-    memset(virgin_bits, 255, MAP_SIZE);
-  }
 
   memset(virgin_tmout, 255, MAP_SIZE);
   memset(virgin_crash, 255, MAP_SIZE);

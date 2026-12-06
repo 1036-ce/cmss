@@ -24,6 +24,7 @@ typedef struct {
   sem_t first_merged;
   uint64_t old[2];
   bool changed[2];
+  uint8_t claim_ret[2];
 } race_t;
 
 static race_t *shared;
@@ -87,6 +88,96 @@ static void test_sequential(void) {
   puts("PASS: previous-value API, no-op/repeat/stale maps, unaligned input, boundary words");
 }
 
+static void test_claim_readonly_and_atomic(void) {
+  cvg_map_t map;
+  _Alignas(8) uint8_t storage[CVG_MAP_SIZE + 1];
+  uint8_t *trace = storage + 1;
+  cvg_map_init(&map);
+  memset(trace, 0, CVG_MAP_SIZE);
+
+  REQUIRE(cvg_map_count_non_255(&map) == 0);
+  REQUIRE(cvg_map_has_new_bits(&map, trace) == 0);
+  REQUIRE(slave_claim_cvg_map(&map, trace) == 0);
+
+  /* Read-only check must report 2 for a pristine edge without modifying cvg_map. */
+  trace[0] = 0x01;
+  trace[CVG_MAP_SIZE - 1] = 0x80;
+  REQUIRE(cvg_map_has_new_bits(&map, trace) == 2);
+  REQUIRE(cvg_map_get(&map, 0) == 0xff);
+  REQUIRE(cvg_map_get(&map, CVG_MAP_SIZE - 1) == 0xff);
+  REQUIRE(cvg_map_count_non_255(&map) == 0);
+
+  /* Atomic claim must return 2 and clear both bits. */
+  REQUIRE(slave_claim_cvg_map(&map, trace) == 2);
+  REQUIRE(cvg_map_get(&map, 0) == 0xfe);
+  REQUIRE(cvg_map_get(&map, CVG_MAP_SIZE - 1) == 0x7f);
+  REQUIRE(cvg_map_count_non_255(&map) == 2);
+
+  /* Repeat claim sees no new bits. */
+  REQUIRE(cvg_map_has_new_bits(&map, trace) == 0);
+  REQUIRE(slave_claim_cvg_map(&map, trace) == 0);
+
+  /* Hit-count bucket change on an already-seen edge must report 1 (read-only & claim). */
+  memset(trace, 0, CVG_MAP_SIZE);
+  trace[0] = 0x02;
+  REQUIRE(cvg_map_has_new_bits(&map, trace) == 1);
+  REQUIRE(cvg_map_get(&map, 0) == 0xfe);
+  REQUIRE(slave_claim_cvg_map(&map, trace) == 1);
+  REQUIRE(cvg_map_get(&map, 0) == 0xfc);
+  REQUIRE(slave_claim_cvg_map(&map, trace) == 0);
+  REQUIRE(cvg_map_count_non_255(&map) == 2);
+
+  puts("PASS: read-only cvg_map_has_new_bits and atomic slave_claim_cvg_map (0/1/2)");
+}
+
+static void test_concurrent_claim(bool same_bit, int first_writer) {
+  first = first_writer;
+  cvg_map_init(&shared->map);
+  memset(shared->old, 0, sizeof(shared->old));
+  memset(shared->claim_ret, 0, sizeof(shared->claim_ret));
+  uint8_t bit_byte[2] = {0x01, same_bit ? 0x01 : 0x02};
+  pid_t children[2];
+  for (int writer = 0; writer < 2; ++writer) {
+    children[writer] = fork();
+    REQUIRE(children[writer] >= 0);
+    if (!children[writer]) {
+      alarm(5);
+      role = writer;
+      uint8_t trace[CVG_MAP_SIZE];
+      memset(trace, 0, sizeof(trace));
+      trace[0] = bit_byte[writer];
+      shared->claim_ret[writer] = slave_claim_cvg_map(&shared->map, trace);
+      _exit(0);
+    }
+  }
+  wait_sem(&shared->ready);
+  wait_sem(&shared->ready);
+  REQUIRE(sem_post(&shared->release) == 0);
+  REQUIRE(sem_post(&shared->release) == 0);
+  for (int writer = 0; writer < 2; ++writer) {
+    int status;
+    pid_t waited;
+    do { waited = waitpid(children[writer], &status, 0); }
+    while (waited < 0 && errno == EINTR);
+    REQUIRE(waited == children[writer]);
+    REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+  uint8_t expected_byte0 = (uint8_t)(0xffu & ~(bit_byte[0] | bit_byte[1]));
+  REQUIRE(cvg_map_get(&shared->map, 0) == expected_byte0);
+  int winner = shared->old[0] == UINT64_MAX ? 0 : 1;
+  if (first >= 0) REQUIRE(winner == first);
+  if (same_bit) {
+    REQUIRE(shared->claim_ret[winner] == 2);
+    REQUIRE(shared->claim_ret[1 - winner] == 0);
+  } else {
+    REQUIRE(shared->claim_ret[winner] == 2);
+    REQUIRE(shared->claim_ret[1 - winner] == 1);
+  }
+  printf("PASS: concurrent-claim %s first=%d ret=%u/%u byte0=0x%02x\n",
+         same_bit ? "same-bit" : "different-bits", first,
+         shared->claim_ret[0], shared->claim_ret[1], cvg_map_get(&shared->map, 0));
+}
+
 static void test_concurrent(bool same_bit, int first_writer) {
   first = first_writer;
   cvg_map_init(&shared->map);
@@ -147,6 +238,7 @@ static void test_concurrent(bool same_bit, int first_writer) {
 int main(void) {
   alarm(15);
   test_sequential();
+  test_claim_readonly_and_atomic();
   shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE,
                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   REQUIRE(shared != MAP_FAILED);
@@ -157,6 +249,8 @@ int main(void) {
   for (int order = -1; order <= 1; ++order) {
     test_concurrent(false, order);
     test_concurrent(true, order);
+    test_concurrent_claim(false, order);
+    test_concurrent_claim(true, order);
   }
   REQUIRE(sem_destroy(&shared->ready) == 0);
   REQUIRE(sem_destroy(&shared->release) == 0);

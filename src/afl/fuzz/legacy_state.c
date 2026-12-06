@@ -23,8 +23,6 @@
 u8 *in_dir,                    /* Input directory with test cases  */
           *out_file,                  /* File to fuzz, if any             */
           *out_dir,                   /* Working & output directory       */
-          *sync_dir,                  /* Synchronization directory        */
-          *sync_id,                   /* Fuzzer ID                        */
           *use_banner,                /* Display banner                   */
           *in_bitmap,                 /* Input bitmap                     */
           *doc_path,                  /* Path to documentation dir        */
@@ -39,7 +37,6 @@ u64 mem_limit  = MEM_LIMIT;    /* Memory cap for child (MB)        */
 u32 stats_update_freq = 1;     /* Stats update frequency (execs)   */
 
 u8  skip_deterministic,        /* Skip deterministic stages?       */
-           force_deterministic,       /* Force deterministic stages?      */
            use_splicing,              /* Recombine input files?           */
            dumb_mode,                 /* Run in non-instrumented mode?    */
            score_changed,             /* Scoring for favorites changed?   */
@@ -73,8 +70,7 @@ s32 forksrv_pid,               /* PID of the fork server           */
 
 u8* trace_bits;                /* SHM with instrumentation bitmap  */
 
-u8  virgin_bits[MAP_SIZE],     /* Regions yet untouched by fuzzing */
-           virgin_tmout[MAP_SIZE],    /* Bits we haven't seen in tmouts   */
+u8         virgin_tmout[MAP_SIZE],    /* Bits we haven't seen in tmouts   */
            virgin_crash[MAP_SIZE];    /* Bits we haven't seen in crashes  */
 
 u8  var_bytes[MAP_SIZE];       /* Bytes that appear to be variable */
@@ -129,8 +125,6 @@ u8 *stage_name = "init",       /* Name of the current fuzz stage   */
 
 s32 stage_cur, stage_max;      /* Stage progression                */
 s32 splicing_with = -1;        /* Splicing with which test case?   */
-
-u32 master_id, master_max;     /* Master instance job splitting    */
 
 u32 syncing_case;              /* Syncing with case #...           */
 

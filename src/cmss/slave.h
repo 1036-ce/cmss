@@ -12,6 +12,7 @@ ipc_status_t slave_send(msg_queue_t* msg_que, const mss_message_t *msg, int len)
 
 // bool slave_update_cvg_map(cvg_map_t* cvg_map, const uint8_t* trace_bits);
 bool slave_update_cvg_map(cvg_map_t* cvg_map, const uint8_t* virgin_map);
+uint8_t slave_claim_cvg_map(cvg_map_t *cvg_map, const uint8_t *trace_bits);
 
 int get_sid(shared_data_t* shada);
 

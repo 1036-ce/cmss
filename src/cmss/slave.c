@@ -30,6 +30,35 @@ bool slave_update_cvg_map(cvg_map_t *cvg_map, const uint8_t *virgin_map) {
   return ret;
 }
 
+static uint8_t classify_claimed_word(uint64_t old_word, uint64_t cur_word) {
+  uint8_t old_b[8], cur_b[8];
+  memcpy(old_b, &old_word, sizeof(old_b));
+  memcpy(cur_b, &cur_word, sizeof(cur_b));
+  for (int b = 0; b < 8; ++b) {
+    if (cur_b[b] && old_b[b] == 0xffu) return 2;
+  }
+  return 1;
+}
+
+uint8_t slave_claim_cvg_map(cvg_map_t *cvg_map, const uint8_t *trace_bits) {
+  if (!cvg_map || !trace_bits) return 0;
+  uint8_t ret = 0;
+  for (int i = 0; i < (CVG_MAP_SIZE >> 3); ++i) {
+    uint64_t cur;
+    memcpy(&cur, trace_bits + (i << 3), sizeof(cur));
+    if (unlikely(cur != 0)) {
+      uint64_t vir = cvg_map_get64(cvg_map, i);
+      if (unlikely((cur & vir) != 0)) {
+        uint64_t old = cvg_map_fetch_and64(cvg_map, i, ~cur);
+        if (unlikely((old & cur) != 0) && ret < 2) {
+          ret = classify_claimed_word(old, cur);
+        }
+      }
+    }
+  }
+  return ret;
+}
+
 static bool parse_instance_index(const char *env, int slave_count, int *out) {
   if (!env || env[0] < '0' || env[0] > '9') return false;
   for (const char *p = env; *p; ++p) {

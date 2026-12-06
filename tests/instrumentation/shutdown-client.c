@@ -20,10 +20,11 @@ int main(void) {
   while (!stopping) usleep(1000);
   const char *mode = getenv("CMSS_TEST_MODE");
   if (client.sid == 0 && mode && !strcmp(mode, "missing")) return 0;
-  uint8_t bits[CVG_MAP_SIZE];
-  memset(bits, 255, sizeof(bits));
-  bits[0] &= ~(1u << client.sid);
-  cmss_client_finalize_coverage(&client, bits);
+  uint8_t trace[CVG_MAP_SIZE];
+  memset(trace, 0, sizeof(trace));
+  trace[0] = (uint8_t)(1u << client.sid);
+  cmss_client_claim_coverage(&client, trace);
+  cmss_client_finalize_coverage(&client);
   if (client.sid == 0 && mode && !strcmp(mode, "nonzero")) return 7;
   if (client.sid == 0 && mode && !strcmp(mode, "signaled")) raise(SIGKILL);
   if (client.sid == 0 && mode && !strcmp(mode, "wrong-pid"))

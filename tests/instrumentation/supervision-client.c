@@ -83,7 +83,8 @@ int main(void) {
   }
   if(child>0&&!hostile){kill(child,SIGINT);while(waitpid(child,NULL,0)<0&&errno==EINTR){}}
   cmss_client_finish(&c);
-  uint8_t bits[CVG_MAP_SIZE];memset(bits,255,sizeof(bits));bits[0]&=~(1u<<c.sid);
-  cmss_client_finalize_coverage(&c,bits);
+  uint8_t trace[CVG_MAP_SIZE];memset(trace,0,sizeof(trace));trace[0]=(uint8_t)(1u<<c.sid);
+  cmss_client_claim_coverage(&c,trace);
+  cmss_client_finalize_coverage(&c);
   return c.failed||shared_data_failed(c.shada)?2:0;
 }

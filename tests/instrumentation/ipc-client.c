@@ -71,8 +71,9 @@ int main(void) {
     usleep(1000);
   }
   ipc_status_t status=cmss_client_finish(&c);
-  uint8_t bits[CVG_MAP_SIZE];memset(bits,255,sizeof(bits));bits[0]&=~(1u<<c.sid);
-  cmss_client_finalize_coverage(&c,bits);
+  uint8_t trace[CVG_MAP_SIZE];memset(trace,0,sizeof(trace));trace[0]=(uint8_t)(1u<<c.sid);
+  cmss_client_claim_coverage(&c,trace);
+  cmss_client_finalize_coverage(&c);
   bool failed=status!=IPC_OK||shared_data_failed(c.shada);
   munmap(c.shm_info.data,c.shm_info.size);close(c.shm_info.fd);
   return failed?2:0;

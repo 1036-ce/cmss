@@ -64,13 +64,12 @@ void show_stats(void) {
   stats_update_freq = stats_ctx.avg_exec / 50;
   if (!stats_update_freq)
     stats_update_freq = 1;
-  u32 bytes = count_non_255_bytes(virgin_bits);
+  u32 bytes = client.cvg_map ? cvg_map_count_non_255(client.cvg_map) : 0;
   double coverage = (double)bytes * 100 / MAP_SIZE;
   double stability = bytes ? 100 - (double)var_byte_count * 100 / bytes : 100;
   if (actions & 2) {
     fuzz_stats_write(&stats_ctx, &s, coverage, stability, stats_ctx.avg_exec);
     save_auto();
-    write_bitmap();
   }
   if (actions & 4)
     fuzz_stats_plot(&stats_ctx, &s, coverage, stats_ctx.avg_exec);

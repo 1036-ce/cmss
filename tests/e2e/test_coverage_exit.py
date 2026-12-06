@@ -143,10 +143,16 @@ def run_case(args, output):
         before_pids, before_map = snapshot(args.binaries, case.runtime, "before-stop-shared-map", shared_fd)
         if before_pids != [0, 0]:
             raise RuntimeError("A running fuzzer published final completion")
-        if args.phase in (*EARLY_STOPS, "initialization", "no-new-seeds"):
+        if args.phase in EARLY_STOPS:
             if before_map != bytes([255]) * 65536:
-                raise RuntimeError("Unexpected initialization or no-new-seed merge")
+                raise RuntimeError("Unexpected early-stop shared coverage mutation")
             result["no_early_merge"] = True
+        elif args.phase == "no-new-seeds":
+            if before_map != bytes([0]) * 65536:
+                raise RuntimeError("Expected -B all-zero baseline in shared cvg_map")
+        elif args.phase == "initialization":
+            if before_map == bytes([255]) * 65536:
+                raise RuntimeError("Expected dry-run coverage to be claimed directly into shared cvg_map")
         case.remember_children()
         result["pids"] = [record["pid"] for record in records]
         # Request whole-task shutdown before individual barrier releases. A
@@ -168,18 +174,17 @@ def run_case(args, output):
             raise RuntimeError("Fuzzer started a target after the early stop request")
         completed, final_map = snapshot(args.binaries, case.runtime, "final-shared-map", shared_fd)
         result["completed_pids"] = completed
-        maps = [path.read_bytes() for path in sorted(case.runtime.glob("fuzzer*/fuzz_bitmap"))]
-        if len(maps) != 2 or any(len(data) != 65536 for data in maps):
-            raise RuntimeError("Every stopped fuzzer must have saved its final bitmap")
-        expected_map = bytes(a & b for a, b in zip(*maps))
-        if args.phase not in EARLY_STOPS and expected_map == bytes([255]) * 65536:
-            raise RuntimeError("No instrumented coverage was exercised")
-        if final_map != expected_map:
-            raise RuntimeError("Final shared coverage differs from final local maps")
+        local_maps = sorted(case.runtime.glob("fuzzer*/fuzz_bitmap"))
+        if local_maps:
+            raise RuntimeError(f"Unexpected per-instance fuzz_bitmap files created: {local_maps}")
+        if args.phase in EARLY_STOPS and final_map != bytes([255]) * 65536:
+            raise RuntimeError("Aborted early-stop phase must not pollute shared cvg_map")
+        if args.phase not in EARLY_STOPS and final_map == bytes([255]) * 65536:
+            raise RuntimeError("No instrumented coverage was exercised in shared cvg_map")
         if any(after & ~before for before, after in zip(before_map, final_map)):
             raise RuntimeError("A previously cleared shared bit was restored")
         result.update(final_union_equal=True, monotonic_between_snapshots=True,
-                      local_map_count=2)
+                      local_map_count=0)
         if args.phase == "missing":
             fault_pid = records[0]["pid"]
             if (completed.count(0) != 1 or fault_pid in completed or

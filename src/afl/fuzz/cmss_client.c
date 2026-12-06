@@ -170,6 +170,14 @@ bool cmss_client_register_endpoint(cmss_client_t *c, uint8_t protocol, const cha
 bool cmss_client_update_coverage(cmss_client_t *c, const uint8_t *bits) {
   return slave_update_cvg_map(c->cvg_map, bits);
 }
+uint8_t cmss_client_has_new_bits(const cmss_client_t *c, const uint8_t *trace_bits) {
+  if (!c || !c->cvg_map) return 0;
+  return cvg_map_has_new_bits(c->cvg_map, trace_bits);
+}
+uint8_t cmss_client_claim_coverage(cmss_client_t *c, const uint8_t *trace_bits) {
+  if (!c || !c->cvg_map) return 0;
+  return slave_claim_cvg_map(c->cvg_map, trace_bits);
+}
 ipc_status_t cmss_client_send_seed_at(cmss_client_t *c, const seed_info_t *seed, uint64_t created_ms) {
   ipc_status_t received = receive_downlink(c);
   if (received != IPC_OK && received != IPC_BUSY) return received;
@@ -243,7 +251,7 @@ ipc_status_t cmss_client_finish(cmss_client_t *c) {
   cmss_client_sync_metrics(c);
   return c->failed || shared_data_failed(c->shada) ? IPC_ERROR : IPC_OK;
 }
-void cmss_client_finalize_coverage(cmss_client_t *c, const uint8_t *bits) {
-  slave_update_cvg_map(c->cvg_map, bits);
+void cmss_client_finalize_coverage(cmss_client_t *c) {
+  if (!c || !c->shada) return;
   shared_data_publish_finalized(c->shada, c->sid, getpid());
 }

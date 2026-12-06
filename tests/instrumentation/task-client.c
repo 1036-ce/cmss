@@ -38,8 +38,9 @@ int main(void) {
   }
   ipc_status_t result=cmss_client_finish(&c);
   unsigned tag=getenv("CMSS_TEST_TAG")?atoi(getenv("CMSS_TEST_TAG")):0;
-  uint8_t bits[CVG_MAP_SIZE];memset(bits,255,sizeof(bits));bits[0]&=~(1u<<(tag*2+c.sid));
-  cmss_client_finalize_coverage(&c,bits);
+  uint8_t trace[CVG_MAP_SIZE];memset(trace,0,sizeof(trace));trace[0]=(uint8_t)(1u<<(tag*2+c.sid));
+  cmss_client_claim_coverage(&c,trace);
+  cmss_client_finalize_coverage(&c);
   bool failed=result!=IPC_OK||shared_data_failed(c.shada);
   shm_dtor(&c.shm_info);
   return failed?2:0;

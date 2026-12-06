@@ -27,7 +27,7 @@ COMMON := $(addprefix $(OBJ)/src/cmss/,$(addsuffix .o,$(COMMON_NAMES)))
 NET := $(OBJ)/src/aflnet/aflnet.o
 SLAVE := $(OBJ)/src/cmss/slave.o
 SUPERVISOR := $(OBJ)/src/cmss/supervisor.o
-TOOLS := afl-gcc afl-fuzz afl-replay aflnet-replay afl-showmap afl-tmin afl-gotcpu afl-analyze afl-as cmss cmss-launch worker validate_cvgmap
+TOOLS := afl-gcc afl-fuzz afl-replay aflnet-replay afl-showmap afl-tmin afl-gotcpu afl-analyze afl-as cmss cmss-launch validate_cvgmap
 SCRIPTS := afl-plot afl-cmin afl-whatsup
 BINS := $(addprefix $(OUT)/,$(TOOLS) $(SCRIPTS))
 FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
@@ -118,6 +118,7 @@ test-seed-sync: $(OUT)/checks/test-seed-sync $(OUT)/checks/sync-server
 	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks invalid
 	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks interrupted-read
 	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks stop
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks claim-guard
 $(OUT)/checks/test-seed-sync: tests/instrumentation/test-seed-sync.c $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LDLIBS) -Wl,--wrap=read
@@ -196,8 +197,6 @@ $(OUT)/cmss: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(SUPERVISOR) $(COM
 $(OUT)/cmss-launch: $(OBJ)/src/cmss/launch.o
 	$(CXX) $(LDFLAGS) $^ -o $@
 $(OUT)/afl-fuzz: $(OBJ)/src/afl/afl-fuzz.o $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
-	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
-$(OUT)/worker: $(OBJ)/src/cmss/worker.o $(NET) $(COMMON) $(SLAVE)
 	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
 $(OUT)/afl-replay: $(OBJ)/src/afl/afl-replay.o $(NET)
 	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)

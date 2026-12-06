@@ -54,12 +54,13 @@ int main(int argc, char **argv) {
     close(start[0]);
     cmss_client_t client = {.sid = 0, .shada = shared,
                            .cvg_map = &shared->cvg_map};
-    uint8_t bits[CVG_MAP_SIZE];
-    memset(bits, 255, sizeof(bits));
-    bits[0] = 254;
-    bits[CVG_MAP_SIZE - 1] = 127;
-    /* No earlier update and no seed report: finalization must merge anyway. */
-    cmss_client_finalize_coverage(&client, bits);
+    uint8_t trace[CVG_MAP_SIZE];
+    memset(trace, 0, sizeof(trace));
+    trace[0] = 0x01;
+    trace[CVG_MAP_SIZE - 1] = 0x80;
+    /* Direct atomic claim updates shared cvg_map; finalization publishes PID without messages. */
+    REQUIRE(cmss_client_claim_coverage(&client, trace) == 2);
+    cmss_client_finalize_coverage(&client);
     _exit(0);
   }
   close(start[0]);

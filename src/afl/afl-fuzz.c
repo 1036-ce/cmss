@@ -19,7 +19,7 @@
 int main(int argc, char** argv) {
 
   u64 prev_queued = 0;
-  u32 sync_interval_cnt = 0, seek_to;
+  u32 seek_to;
   u8  *extras_dir = 0;
   u8  exit_1 = !!getenv("AFL_BENCH_JUST_ONE");
   //char** use_argv;
@@ -49,8 +49,6 @@ int main(int argc, char** argv) {
 
   setup_signal_handlers();
   check_asan_opts();
-
-  if (sync_id) fix_up_sync();
 
   if (!strcmp(in_dir, out_dir))
     FATAL("Input and output directories can't be the same");
@@ -202,13 +200,7 @@ int main(int argc, char** argv) {
       log_info("fuzz_one start");
       skipped_fuzz = fuzz_one(use_argv);
       log_info("fuzz_one done");
-
-      if (!stop_soon && sync_id && !skipped_fuzz) {
-
-        if (!(sync_interval_cnt++ % SYNC_INTERVAL))
-          sync_fuzzers(use_argv);
-
-      }
+      (void)skipped_fuzz;
 
       if (!stop_soon && exit_1) stop_soon = 2;
 
@@ -257,19 +249,10 @@ int main(int argc, char** argv) {
 
         prev_queued = queued_paths;
 
-        if (sync_id && queue_cycle == 1 && getenv("AFL_IMPORT_FIRST"))
-          sync_fuzzers(use_argv);
-
       }
 
       skipped_fuzz = fuzz_one(use_argv);
-
-      if (!stop_soon && sync_id && !skipped_fuzz) {
-
-        if (!(sync_interval_cnt++ % SYNC_INTERVAL))
-          sync_fuzzers(use_argv);
-
-      }
+      (void)skipped_fuzz;
 
       if (!stop_soon && exit_1) stop_soon = 2;
 
@@ -300,9 +283,7 @@ stop_fuzzing:
   /* A normal stop during calibration needs the same final snapshot and
      publication as a stop from either fuzzing loop. */
   cmss_client_finish(&client);
-  bitmap_changed = 1;
-  write_bitmap();
-  cmss_client_finalize_coverage(&client, virgin_bits);
+  cmss_client_finalize_coverage(&client);
   write_stats_file(0, 0, 0);
   save_auto();
 
@@ -323,7 +304,6 @@ stop_fuzzing:
   destroy_queue();
   destroy_extras();
   ck_free(target_path);
-  ck_free(sync_id);
 
   destroy_ipsm();
 

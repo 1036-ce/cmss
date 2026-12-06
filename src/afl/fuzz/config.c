@@ -294,16 +294,8 @@ void fix_up_banner(u8* name) {
 
   if (!use_banner) {
 
-    if (sync_id) {
-
-      use_banner = sync_id;
-
-    } else {
-
-      u8* trim = strrchr(name, '/');
-      if (!trim) use_banner = name; else use_banner = trim + 1;
-
-    }
+    u8* trim = strrchr(name, '/');
+    if (!trim) use_banner = name; else use_banner = trim + 1;
 
   }
 
@@ -361,7 +353,6 @@ void usage(u8* argv0) {
        "Other stuff:\n\n"
 
        "  -T text       - text banner to show on the screen\n"
-       "  -M / -S id    - distributed mode (see parallel_fuzzing.txt)\n"
        "  -C            - crash exploration mode (the peruvian rabbit thing)\n\n"
 
        "For additional tips, please consult %s/README.\n\n",
@@ -374,47 +365,6 @@ void usage(u8* argv0) {
 
 
 /* Prepare output directories and fds. */
-
-void fix_up_sync(void) {
-
-  u8* x = sync_id;
-
-  if (dumb_mode)
-    FATAL("-S / -M and -n are mutually exclusive");
-
-  if (skip_deterministic) {
-
-    if (force_deterministic)
-      FATAL("use -S instead of -M -d");
-    else
-      FATAL("-S already implies -d");
-
-  }
-
-  while (*x) {
-
-    if (!isalnum(*x) && *x != '_' && *x != '-')
-      FATAL("Non-alphanumeric fuzzer ID specified via -S or -M");
-
-    x++;
-
-  }
-
-  if (strlen(sync_id) > 32) FATAL("Fuzzer ID too long");
-
-  x = alloc_printf("%s/%s", out_dir, sync_id);
-
-  sync_dir = out_dir;
-  out_dir  = x;
-
-  if (!force_deterministic) {
-    skip_deterministic = 1;
-    use_splicing = 1;
-  }
-
-}
-
-
 
 void detect_file_args(char** argv) {
 
@@ -612,7 +562,7 @@ int check_ep_capability(cap_value_t cap, const char *filename) {
 void fuzz_parse_options(int argc, char **argv, u8 **extras_dir) {
  s32 opt;
  u8 mem_limit_given=0;
-  while ((opt = getopt(argc, argv, "+i:f:m:t:T:nCB:S:M:x:QN:D:W:w:e:P:Fc:l:")) > 0) {
+  while ((opt = getopt(argc, argv, "+i:f:m:t:T:nCB:x:QN:D:W:w:e:P:Fc:l:")) > 0) {
 
     switch (opt) {
 

@@ -161,6 +161,17 @@ static void test_instance_slots_and_endpoints(void) {
   CHECK(shared_data_register_endpoint(s, 0, 0, "127.0.0.1", 8554, 15000));
   CHECK(!shared_data_register_endpoint(s, 1, 0, "127.0.0.1", 15000, 15002));
   shared_data_dtor(2, s);
+  /* Same loopback endpoint in distinct network namespaces must NOT conflict. */
+  shared_data_init(2, s);
+  CHECK(get_sid(s) == 0 && get_sid(s) == 1);
+  s->slots[0].owner_pid = getpid();
+  s->slots[1].owner_pid = getpid();
+  CHECK(shared_data_register_endpoint(s, 0, 0, "127.0.0.1", 21, 0));
+  s->slots[0].net_ns_ino += 1;
+  CHECK(shared_data_register_endpoint(s, 1, 0, "127.0.0.1", 21, 0));
+  CHECK(!shared_data_failed(s));
+  shared_data_dtor(2, s);
+
   munmap(s, sizeof(shared_data_t));
   unsetenv(CMSS_INSTANCE_ENV);
   puts("PASS: stable instance slots and endpoint conflict checks");

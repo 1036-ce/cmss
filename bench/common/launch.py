@@ -16,9 +16,19 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = runtime / "launch-state.json"
         records = json.loads(state.read_text()) if state.exists() else []
-        slot = len(records)
-        if slot >= len(config["commands"]):
-            raise RuntimeError("CMSS started more fuzzers than requested")
+        env_slot = os.environ.get("CMSS_INSTANCE_INDEX")
+        if env_slot is not None:
+            if not env_slot.isdigit():
+                raise RuntimeError(f"Invalid CMSS_INSTANCE_INDEX: {env_slot!r}")
+            slot = int(env_slot)
+            if not 0 <= slot < len(config["commands"]):
+                raise RuntimeError(f"CMSS_INSTANCE_INDEX out of range: {slot}")
+            if any(record["slot"] == slot for record in records):
+                raise RuntimeError(f"Duplicate launch for CMSS_INSTANCE_INDEX={slot}")
+        else:
+            slot = len(records)
+            if slot >= len(config["commands"]):
+                raise RuntimeError("CMSS started more fuzzers than requested")
         libc = ctypes.CDLL(None, use_errno=True)
         adapted = config.get("target", "live555") != "live555"
         flags = 0x40000000 | (0x00020000 if adapted else 0)  # NEWNET, optionally NEWNS; retain IPC.
@@ -44,6 +54,7 @@ def main():
                         "network_namespace": os.readlink("/proc/self/ns/net"),
                         "mount_namespace": os.readlink("/proc/self/ns/mnt"),
                         "sidecar_pids": [process.pid for process in sidecars]})
+        records.sort(key=lambda record: record["slot"])
         temporary = state.with_suffix(".tmp")
         temporary.write_text(json.dumps(records, indent=2) + "\n")
         temporary.replace(state)

@@ -12,7 +12,7 @@
 #include "cvg_map.h"
 
 #define CMSS_SHARED_MAGIC UINT64_C(0x434d53535441534b)
-#define CMSS_SHARED_VERSION 3u
+#define CMSS_SHARED_VERSION 4u
 typedef struct {
   uint64_t magic, total_size;
   uint32_t version, header_size, ready, instance_count;
@@ -27,6 +27,8 @@ typedef struct {
   uint8_t protocol;
   uint16_t port;
   uint16_t source_port;
+  uint64_t net_ns_dev;
+  uint64_t net_ns_ino;
   char host[CMSS_ENDPOINT_HOST_SIZE];
 } cmss_instance_slot_t;
 

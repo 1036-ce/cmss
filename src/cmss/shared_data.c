@@ -110,6 +110,10 @@ bool shared_data_register_endpoint(shared_data_t *shada, int sid, uint8_t protoc
   }
   bool ok = true;
   pid_t self = getpid();
+  struct stat ns_st;
+  bool has_net_ns = (stat("/proc/self/ns/net", &ns_st) == 0);
+  uint64_t net_ns_dev = has_net_ns ? (uint64_t)ns_st.st_dev : 0;
+  uint64_t net_ns_ino = has_net_ns ? (uint64_t)ns_st.st_ino : 0;
   cmss_instance_slot_t *slot = &shada->slots[sid];
   if (slot->owner_pid != self || __atomic_load_n(&slot->endpoint_registered, __ATOMIC_ACQUIRE)) {
     log_error("slave %d: invalid slot ownership or duplicate endpoint registration pid=%ld owner=%ld",
@@ -120,6 +124,9 @@ bool shared_data_register_endpoint(shared_data_t *shada, int sid, uint8_t protoc
     if (j == sid) continue;
     const cmss_instance_slot_t *other = &shada->slots[j];
     if (!__atomic_load_n(&other->endpoint_registered, __ATOMIC_ACQUIRE)) continue;
+    bool same_net_ns = (!has_net_ns || !other->net_ns_ino ||
+                        (other->net_ns_dev == net_ns_dev && other->net_ns_ino == net_ns_ino));
+    if (!same_net_ns) continue;
     if (other->protocol == protocol && other->port == port && strcmp(other->host, host) == 0) {
       log_error("slave %d: endpoint conflict proto=%u %s:%u already registered by sid=%d",
                 sid, (unsigned)protocol, host, (unsigned)port, j);
@@ -141,6 +148,8 @@ bool shared_data_register_endpoint(shared_data_t *shada, int sid, uint8_t protoc
     slot->protocol = protocol;
     slot->port = port;
     slot->source_port = source_port;
+    slot->net_ns_dev = net_ns_dev;
+    slot->net_ns_ino = net_ns_ino;
     memset(slot->host, 0, sizeof(slot->host));
     memcpy(slot->host, host, strlen(host) + 1);
     __atomic_store_n(&slot->endpoint_registered, 1, __ATOMIC_RELEASE);

@@ -141,14 +141,15 @@ int main(int argc, char **argv) {
   process_supervisor processes(&stop_signal);
   if (!processes.enable() || stop_signal) { free(file); return 1; }
   shm_info_t mapping;
-  if (!shm_init(name, sizeof(shared_data_t), &mapping)) {
+  size_t shm_size = shared_data_total_size(count);
+  if (!shm_size || !shm_init(name, shm_size, &mapping)) {
     int error = errno; fprintf(stderr, "CMSS create shared object %s failed: %s\n", name, strerror(error));
     if (error == EEXIST) shm_describe(name);
     free(file);
     return 1;
   }
   auto *shared = (shared_data_t *)mapping.data;
-  shared_data_init(count, shared);
+  shared_data_init_sized(count, shared, mapping.size);
   if (shared_data_failed(shared) || setenv(CMSS_TASK_ENV, shared->header.task_id, 1) ||
       dprintf(root.fd, "creator=%ld task=%s shm=%s\n", (long)getpid(), shared->header.task_id, name) < 0) {
     fprintf(stderr, "CMSS shared task identity initialization failed\n");

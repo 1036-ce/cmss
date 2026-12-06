@@ -1,0 +1,82 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cmss_config.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CMSS_SEED_PAYLOAD_MAGIC UINT32_C(0x53454544)
+#define CMSS_SEED_FLAG_INITIAL  (1u << 0)
+#define CMSS_SEED_FLAG_NEW_COV  (1u << 1)
+#define CMSS_SEED_FLAG_VAR      (1u << 2)
+
+#define CMSS_BOOTSTRAP_PENDING  UINT32_C(0)
+#define CMSS_BOOTSTRAP_READY    UINT32_C(1)
+#define CMSS_BOOTSTRAP_FAILED   UINT32_C(2)
+
+#define CMSS_MAX_SEED_REGIONS   UINT32_C(4096)
+#define CMSS_MAX_STATE_ENTRIES  UINT32_C(65536)
+
+typedef struct {
+  int32_t start_byte;
+  int32_t end_byte;
+  uint32_t state_offset;
+  uint32_t state_count;
+} cmss_wire_region_t;
+
+typedef struct {
+  uint32_t magic;
+  uint32_t flags;
+  uint32_t seed_len;
+  uint32_t region_count;
+  uint32_t total_state_entries;
+  uint32_t generating_state_id;
+  uint32_t unique_state_count;
+  uint32_t bitmap_size;
+  uint32_t exec_cksum;
+  uint32_t depth;
+  uint64_t exec_us;
+  uint8_t trace_mini[CVG_MAP_SIZE >> 3];
+} cmss_seed_payload_hdr_t;
+
+typedef struct {
+  uint32_t payload_len;
+  uint32_t reserved;
+} cmss_slot_ref_t;
+
+typedef struct {
+  uint32_t initial_seed_count;
+  uint32_t state_aware;
+  uint32_t state_count;
+} cmss_bootstrap_done_t;
+
+static inline bool cmss_seed_payload_total_bytes(uint32_t seed_len,
+                                                 uint32_t region_count,
+                                                 uint32_t total_state_entries,
+                                                 size_t *out_bytes) {
+  if (!seed_len || !region_count || region_count > CMSS_MAX_SEED_REGIONS ||
+      total_state_entries > CMSS_MAX_STATE_ENTRIES) {
+    return false;
+  }
+  size_t total = sizeof(cmss_seed_payload_hdr_t);
+  size_t seed_bytes = (size_t)seed_len;
+  size_t reg_bytes = (size_t)region_count * sizeof(cmss_wire_region_t);
+  size_t st_bytes = (size_t)total_state_entries * sizeof(uint32_t);
+  if (total > SIZE_MAX - seed_bytes) return false;
+  total += seed_bytes;
+  if (total > SIZE_MAX - reg_bytes) return false;
+  total += reg_bytes;
+  if (total > SIZE_MAX - st_bytes) return false;
+  total += st_bytes;
+  if (out_bytes) *out_bytes = total;
+  return true;
+}
+
+#ifdef __cplusplus
+}
+#endif

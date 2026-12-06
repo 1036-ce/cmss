@@ -2,7 +2,11 @@
 
 #include <string>
 #include <cstddef>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 extern "C" {
 #include "args.h"
@@ -50,11 +54,33 @@ ipc_status_t master_send_all_except(int slave_cnt, int sid, shared_data_t* shada
 
 ipc_status_t master_try_fetch(msg_queue_t* msg_que, mss_message_t* msg, int count = MAX_PROCESS_CNT);
 
+struct cmss_global_seed_t {
+  uint32_t id = 0;
+  int origin_sid = 0;
+  uint32_t flags = 0;
+  uint32_t generating_state_id = 0;
+  uint32_t unique_state_count = 0;
+  uint32_t bitmap_size = 0;
+  uint32_t exec_cksum = 0;
+  uint32_t depth = 0;
+  uint64_t exec_us = 0;
+  std::vector<uint8_t> bytes;
+  std::vector<cmss_wire_region_t> regions;
+  std::vector<uint32_t> state_ids;
+  std::vector<uint8_t> trace_mini;
+  std::string queue_path;
+  std::string replayable_path;
+};
+
 struct master_session {
   shared_data_t *shared;
   ipc_pending_t pending{};
   std::unordered_map<std::string, seed_info_t> seeds;
-  uint64_t accepted[MAX_PROCESS_CNT]{}, busy_since = 0;
+  std::vector<cmss_global_seed_t> global_pool;
+  std::unordered_set<std::string> global_pool_hashes;
+  std::set<uint32_t> global_states;
+  std::set<std::pair<uint32_t, uint32_t>> global_ipsm_edges;
+  uint64_t accepted[MAX_PROCESS_CNT]{}, bootstrap_accepted = 0, busy_since = 0;
   uint64_t uplink_received = 0, seeds_received = 0, seeds_archived = 0;
   uint64_t seeds_deduped = 0, seeds_failed = 0, downlink_broadcasts = 0;
   uint64_t master_proc_count = 0, master_proc_sum_ms = 0, master_proc_max_ms = 0;

@@ -209,7 +209,7 @@ def run_case(args, root, mode):
                 seed_src.write_bytes(sample)
                 ipc("notify", 0, "source/queue/id:900000,sync")
                 wait_for(lambda: int(ipc("pending", 1)) > 0, 5, "master broadcast queued")
-                archives = list((runtime / "master").iterdir())
+                archives = [p for p in (runtime / "master").iterdir() if p.is_file() and p.name.startswith("seed:")]
                 if len(archives) != 1 or archives[0].read_bytes() != sample:
                     raise RuntimeError("Master archive missing or altered")
                 archive_digest = hashlib.sha256(archives[0].read_bytes()).hexdigest()
@@ -277,7 +277,7 @@ def run_case(args, root, mode):
                     p = runtime / "source/queue" / f"id:{tag}"
                     p.write_bytes(content)
                     ipc("notify", 0, f"source/queue/id:{tag}", req_id)
-                wait_for(lambda: len(list((runtime / "master").iterdir())) == 3 and int(ipc("pending", 1)) >= 400,
+                wait_for(lambda: len([p for p in (runtime / "master").iterdir() if p.is_file() and p.name.startswith("seed:")]) == 3 and int(ipc("pending", 1)) >= 400,
                          5, "all three broadcasts queued")
                 (runtime / f"test-sync-release-{receiver_pid}").touch()
                 wait_for(lambda: receiver_log.read_text().count("reject sync seed") == 3,

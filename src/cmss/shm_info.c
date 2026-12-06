@@ -49,6 +49,24 @@ bool shm_lookup(const char *name, size_t expected_size, shm_info_t *s) {
   if (s->data == MAP_FAILED) { int error = errno; shm_dtor(s); errno = error; return false; }
   return true;
 }
+bool shm_lookup_shared(const char *name, shm_info_t *s) {
+  if (!prepare(name, s)) { errno = EINVAL; return false; }
+  s->fd = shm_open(name, O_RDWR | O_CLOEXEC, 0);
+  if (s->fd < 0) return false;
+  struct stat st;
+  if (fstat(s->fd, &st)) { int error = errno; shm_dtor(s); errno = error; return false; }
+  size_t min_size = sizeof(shared_data_t);
+  size_t max_size = shared_data_total_size(MAX_PROCESS_CNT);
+  if (st.st_size < (off_t)min_size || (size_t)st.st_size > max_size) {
+    fprintf(stderr, "CMSS incompatible shared size name=%s actual=%lld range=%zu..%zu; not modified\n",
+            name, (long long)st.st_size, min_size, max_size);
+    shm_dtor(s); errno = EPROTO; return false;
+  }
+  s->size = (size_t)st.st_size;
+  s->data = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0);
+  if (s->data == MAP_FAILED) { int error = errno; shm_dtor(s); errno = error; return false; }
+  return true;
+}
 bool shm_dtor(shm_info_t *s) {
   bool ok = true;
   if (s->created && !s->retain && s->creator == getpid() && s->fd >= 0) {

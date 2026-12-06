@@ -28,7 +28,7 @@ typedef struct {
   msg_queue_t *msg_que;
   cvg_map_t *cvg_map;
   ipc_pending_t pending;
-  uint64_t next_request, config_request, busy_since;
+  uint64_t next_request, next_bootstrap_request, config_request, busy_since;
   int failed;
 } cmss_client_t;
 ipc_status_t cmss_client_connect(cmss_client_t *);
@@ -40,6 +40,14 @@ uint8_t cmss_client_has_new_bits(const cmss_client_t *, const uint8_t *trace_bit
 uint8_t cmss_client_claim_coverage(cmss_client_t *, const uint8_t *trace_bits);
 ipc_status_t cmss_client_send_seed(cmss_client_t *, const seed_info_t *);
 ipc_status_t cmss_client_send_seed_at(cmss_client_t *, const seed_info_t *, uint64_t created_ms);
+ipc_status_t cmss_client_send_bootstrap_seed(cmss_client_t *, const cmss_seed_payload_hdr_t *hdr,
+                                             const uint8_t *seed_bytes,
+                                             const cmss_wire_region_t *regions,
+                                             const uint32_t *state_ids);
+ipc_status_t cmss_client_send_bootstrap_done(cmss_client_t *, uint32_t initial_seed_count,
+                                             uint32_t state_aware, uint32_t state_count);
+ipc_status_t cmss_client_wait_bootstrap_ack(cmss_client_t *, volatile uint8_t *stop_flag);
+ipc_status_t cmss_client_wait_bootstrap_ready(cmss_client_t *, volatile uint8_t *stop_flag);
 void cmss_client_record_exec(cmss_client_t *, uint64_t total_execs);
 void cmss_client_record_discovery(cmss_client_t *, uint64_t count);
 void cmss_client_record_import(cmss_client_t *, const mss_message_t *msg, uint8_t accepted, uint64_t done_ms);

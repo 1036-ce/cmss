@@ -822,11 +822,132 @@ void write_to_testcase(void* mem, u32 len) {
 
 }
 
+static bool publish_bootstrap_seed(struct queue_entry *q, const u8 *use_mem) {
+  if (!client.shada || !client.shada->payload_slot_size || client.sid != 0) return true;
+  if (!q || !use_mem || !q->len || !q->region_count) {
+    log_error("slave 0: invalid bootstrap seed metadata len=%u regions=%u",
+              q ? q->len : 0u, q ? q->region_count : 0u);
+    client.failed = 1;
+    shared_data_fail(client.shada);
+    return false;
+  }
+  u32 total_states = 0;
+  for (u32 i = 0; i < q->region_count; ++i) {
+    if (q->regions[i].state_count > CMSS_MAX_STATE_ENTRIES - total_states) {
+      log_error("slave 0: bootstrap seed state entries overflow region=%u count=%u",
+                i, q->regions[i].state_count);
+      client.failed = 1;
+      shared_data_fail(client.shada);
+      return false;
+    }
+    total_states += q->regions[i].state_count;
+  }
+  cmss_wire_region_t *wire_regs = (cmss_wire_region_t *)ck_alloc(q->region_count * sizeof(*wire_regs));
+  uint32_t *wire_states = total_states ? (uint32_t *)ck_alloc(total_states * sizeof(*wire_states)) : NULL;
+  u32 offset = 0;
+  for (u32 i = 0; i < q->region_count; ++i) {
+    wire_regs[i].start_byte = q->regions[i].start_byte;
+    wire_regs[i].end_byte = q->regions[i].end_byte;
+    wire_regs[i].state_offset = offset;
+    wire_regs[i].state_count = q->regions[i].state_count;
+    for (u32 k = 0; k < q->regions[i].state_count; ++k) {
+      wire_states[offset++] = q->regions[i].state_sequence[k];
+    }
+  }
+  cmss_seed_payload_hdr_t hdr;
+  memset(&hdr, 0, sizeof(hdr));
+  hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
+  hdr.flags = CMSS_SEED_FLAG_INITIAL |
+              (q->has_new_cov ? CMSS_SEED_FLAG_NEW_COV : 0u) |
+              (q->var_behavior ? CMSS_SEED_FLAG_VAR : 0u);
+  hdr.seed_len = q->len;
+  hdr.region_count = q->region_count;
+  hdr.total_state_entries = total_states;
+  hdr.generating_state_id = q->generating_state_id;
+  hdr.unique_state_count = q->unique_state_count;
+  hdr.bitmap_size = q->bitmap_size;
+  hdr.exec_cksum = q->exec_cksum;
+  hdr.depth = (uint32_t)q->depth;
+  hdr.exec_us = q->exec_us;
+  if (q->trace_mini) {
+    memcpy(hdr.trace_mini, q->trace_mini, sizeof(hdr.trace_mini));
+  } else {
+    minimize_bits(hdr.trace_mini, trace_bits);
+  }
+  ipc_status_t st = cmss_client_send_bootstrap_seed(&client, &hdr, use_mem, wire_regs, wire_states);
+  if (st == IPC_OK) st = cmss_client_wait_bootstrap_ack(&client, &stop_soon);
+  ck_free(wire_regs);
+  if (wire_states) ck_free(wire_states);
+  if (st == IPC_STOPPED) { stop_soon = 1; return false; }
+  return st == IPC_OK;
+}
+
 void perform_dry_run(char** argv) {
 
   struct queue_entry* q = queue;
   u32 cal_failures = 0;
+  u32 bootstrapped = 0;
   u8* skip_crashes = getenv("AFL_SKIP_CRASHES");
+  bool use_bootstrap = (client.shada && client.shada->payload_slot_size > 0);
+
+  if (use_bootstrap && client.sid > 0 && q) {
+    /* Non-zero instances perform a single local target & instrumentation probe
+       without modifying shared cvg_map, then wait for sid=0 bootstrap_ready. */
+    q->is_initial_seed = 1;
+    u8 *fn = strrchr(q->fname, '/') + 1;
+    ACTF("Slave %d probing local target with '%s'...", client.sid, fn);
+    if (dumb_mode != 1 && !no_forkserver && !forksrv_pid) {
+      init_forkserver(argv);
+      if (stop_soon) return;
+    }
+    kl_messages = construct_kl_messages(q->fname, q->regions, q->region_count);
+    u32 use_tmout = exec_tmout;
+    if (resuming_fuzz) {
+      use_tmout = MAX(exec_tmout + CAL_TMOUT_ADD, exec_tmout * CAL_TMOUT_PERC / 100);
+    }
+    u64 t0 = get_cur_time_us();
+    u8 fault = run_target(argv, use_tmout);
+    u64 dt = get_cur_time_us() - t0;
+    if (stop_soon) { delete_kl_messages(kl_messages); return; }
+    if (fault == FAULT_ERROR) {
+      delete_kl_messages(kl_messages);
+      FATAL("Unable to execute target application ('%s')", argv[0]);
+    }
+    if (!dumb_mode && !count_bytes(trace_bits)) {
+      delete_kl_messages(kl_messages);
+      FATAL("No instrumentation detected");
+    }
+    if (fault == FAULT_TMOUT && !(timeout_given > 1)) {
+      delete_kl_messages(kl_messages);
+      FATAL("Test case '%s' results in a timeout", fn);
+    }
+    if (fault == FAULT_CRASH && !crash_mode && !skip_crashes) {
+      delete_kl_messages(kl_messages);
+      FATAL("Test case '%s' results in a crash", fn);
+    }
+    if (fault == FAULT_NONE) check_map_coverage();
+    q->exec_us = dt ? dt : 1;
+    q->bitmap_size = count_bytes(trace_bits);
+    q->exec_cksum = hash32(trace_bits, MAP_SIZE, HASH_CONST);
+    total_cal_us += q->exec_us;
+    total_cal_cycles += 1;
+    total_bitmap_size += q->bitmap_size;
+    total_bitmap_entries += 1;
+    update_bitmap_score(q);
+    if (state_aware_mode) {
+      update_state_aware_variables(q, 1);
+    }
+    u8 *fn_replay = alloc_printf("%s/replayable-queue/%s", out_dir, basename(q->fname));
+    save_kl_messages_to_file(kl_messages, fn_replay, 1, messages_sent);
+    ck_free(fn_replay);
+    delete_kl_messages(kl_messages);
+    if (stop_soon) return;
+    ipc_status_t wst = cmss_client_wait_bootstrap_ready(&client, &stop_soon);
+    if (wst == IPC_STOPPED) { stop_soon = 1; return; }
+    if (wst != IPC_OK) { stop_soon = 1; return; }
+    OKF("Slave %d local probe passed and global bootstrap ready.", client.sid);
+    return;
+  }
 
   while (q) {
 
@@ -857,7 +978,6 @@ void perform_dry_run(char** argv) {
     kl_messages = construct_kl_messages(q->fname, q->regions, q->region_count);
 
     res = calibrate_case(argv, q, use_mem, 0, 1);
-    ck_free(use_mem);
 
     /* Update state-aware variables (e.g., state machine, regions and their annotations */
     if (state_aware_mode) {
@@ -872,11 +992,21 @@ void perform_dry_run(char** argv) {
     /* AFLNet delete the kl_messages */
     delete_kl_messages(kl_messages);
 
-    if (stop_soon) return;
+    if (stop_soon) { ck_free(use_mem); return; }
 
-    if (res == crash_mode || res == FAULT_NOBITS)
+    if (res == crash_mode || res == FAULT_NOBITS) {
       SAYF("" "    len = %u, map size = %u, exec speed = %llu us\n" "",
            q->len, q->bitmap_size, q->exec_us);
+      if (use_bootstrap && client.sid == 0) {
+        if (!publish_bootstrap_seed(q, use_mem)) {
+          ck_free(use_mem);
+          stop_soon = 1;
+          return;
+        }
+        ++bootstrapped;
+      }
+    }
+    ck_free(use_mem);
 
     switch (res) {
 
@@ -1040,6 +1170,17 @@ void perform_dry_run(char** argv) {
     if (cal_failures * 5 > queued_paths)
       WARNF("" "High percentage of rejected test cases, check settings!");
 
+  }
+
+  if (use_bootstrap && client.sid == 0 && !stop_soon) {
+    ipc_status_t st = cmss_client_send_bootstrap_done(&client, bootstrapped,
+                                                      state_aware_mode ? 1u : 0u,
+                                                      state_ids_count);
+    if (st == IPC_OK) st = cmss_client_wait_bootstrap_ack(&client, &stop_soon);
+    if (st != IPC_OK) {
+      stop_soon = 1;
+      return;
+    }
   }
 
   OKF("All test cases processed.");

@@ -200,6 +200,8 @@ void init_forkserver(char** argv) {
     return;
   }
 
+  if (stop_soon) return;
+
   if (child_timed_out)
     FATAL("Timeout while initializing fork server (adjusting -t may help)");
 
@@ -610,6 +612,7 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
 
   if (dumb_mode != 1 && !no_forkserver && !forksrv_pid) {
     init_forkserver(argv);
+    if (stop_soon) goto abort_calibration;
   }
 
   if (q->exec_cksum) {

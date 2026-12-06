@@ -3,9 +3,9 @@
 #include "message.h"
 #include <stdlib.h>
 #include <string.h>
-void __real_shared_data_init(int,shared_data_t *);
-void __wrap_shared_data_init(int count,shared_data_t *s) {
-  __real_shared_data_init(count,s);
+void __real_shared_data_init_sized(int,shared_data_t *,size_t);
+void __wrap_shared_data_init_sized(int count,shared_data_t *s,size_t mapped_size) {
+  __real_shared_data_init_sized(count,s,mapped_size);
   s->msg_que.state.capacity=257;
   for(int i=0;i<count;++i)s->ring_bufs[i].state.capacity=257;
 }

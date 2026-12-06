@@ -1,4 +1,5 @@
 #include "master.h"
+#include "config.h"
 extern "C" {
 #include "fuzz/cmss_client.h"
 }
@@ -160,6 +161,188 @@ static void mixed_confirmations(shared_data_t *s) {
   }
   puts("PASS: arrived ACK behind SYNC is consumed before request timeout");
 }
+static void bootstrap(void) {
+  size_t total = shared_data_total_size(3);
+  auto *s = (shared_data_t *)mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(s != MAP_FAILED);
+  shared_data_init_sized(3, s, total);
+  CHECK(std::filesystem::remove_all("master") >= 0);
+  CHECK(master_dir_init());
+  master_session master(s);
+  configure(master);
+  auto c0 = local(s, 0);
+  CHECK(shared_data_bootstrap_state(s) == CMSS_BOOTSTRAP_PENDING);
+
+  /* 1) Multi-region seed with embedded NUL and state annotations. */
+  std::string m1("OPT\0A", 5), m2("PLAY\0B", 6);
+  std::string raw1 = m1 + m2;
+  cmss_wire_region_t regs1[2] = {{0, 4, 0, 2}, {5, 10, 2, 3}};
+  uint32_t states1[5] = {0, 200, 0, 200, 201};
+  uint8_t mini[CVG_MAP_SIZE >> 3];
+  memset(mini, 0, sizeof(mini));
+  mini[0] = 0x20;
+  cmss_seed_payload_hdr_t hdr{};
+  hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
+  hdr.flags = CMSS_SEED_FLAG_INITIAL;
+  hdr.seed_len = (uint32_t)raw1.size();
+  hdr.region_count = 2;
+  hdr.total_state_entries = 5;
+  hdr.unique_state_count = 3;
+  hdr.bitmap_size = 1;
+  hdr.exec_cksum = 0x12345678u;
+  hdr.exec_us = 1234;
+  memcpy(hdr.trace_mini, mini, sizeof(mini));
+  CHECK(cmss_client_send_bootstrap_seed(&c0, &hdr, (const uint8_t *)raw1.data(), regs1, states1) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(master.global_pool.size() == 1);
+  mss_message_t unused{};
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+
+  /* 2) Duplicate bytes are deduplicated without growing global_pool. */
+  CHECK(cmss_client_send_bootstrap_seed(&c0, &hdr, (const uint8_t *)raw1.data(), regs1, states1) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(master.global_pool.size() == 1);
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+
+  /* 3) Full MAX_FILE (1 MiB) seed fits in uplink payload slot and archives cleanly. */
+  std::string big(MAX_FILE, 'Z');
+  big[0] = 'A'; big[MAX_FILE - 1] = 'Q';
+  cmss_wire_region_t regs_big[1] = {{0, MAX_FILE - 1, 0, 2}};
+  uint32_t states_big[2] = {0, 300};
+  hdr.seed_len = MAX_FILE;
+  hdr.region_count = 1;
+  hdr.total_state_entries = 2;
+  hdr.unique_state_count = 2;
+  CHECK(cmss_client_send_bootstrap_seed(&c0, &hdr, (const uint8_t *)big.data(), regs_big, states_big) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(master.global_pool.size() == 2);
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+
+  /* Verify master/queue/, master/replayable-queue/, and master/ipsm.dot. */
+  size_t q_cnt = 0, rq_cnt = 0;
+  for (const auto &e : std::filesystem::directory_iterator("master/queue")) {
+    if (e.is_regular_file()) ++q_cnt;
+  }
+  for (const auto &e : std::filesystem::directory_iterator("master/replayable-queue")) {
+    if (e.is_regular_file()) ++rq_cnt;
+  }
+  CHECK(q_cnt == 2 && rq_cnt == 2);
+  std::ifstream q0("master/queue/id:000000,orig:sid0", std::ios::binary);
+  std::string q0_bytes((std::istreambuf_iterator<char>(q0)), {});
+  CHECK(q0_bytes == raw1);
+  std::ifstream rq0("master/replayable-queue/id:000000,orig:sid0", std::ios::binary);
+  std::string rq0_bytes((std::istreambuf_iterator<char>(rq0)), {});
+  CHECK(rq0_bytes.size() == raw1.size() + 8);
+  uint32_t l0 = 0, l1 = 0;
+  memcpy(&l0, rq0_bytes.data(), 4);
+  memcpy(&l1, rq0_bytes.data() + 4 + m1.size(), 4);
+  CHECK(l0 == m1.size() && l1 == m2.size());
+  std::ifstream dot("master/ipsm.dot");
+  std::string dot_text((std::istreambuf_iterator<char>(dot)), {});
+  CHECK(dot_text.find("200") != std::string::npos && dot_text.find("300") != std::string::npos);
+
+  /* 4) Single-in-flight guard rejects concurrent BOOTSTRAP_SEED / BOOTSTRAP_DONE,
+        and duplicate BOOTSTRAP_SEED / BOOTSTRAP_DONE are acknowledged idempotently. */
+  {
+    cmss_wire_region_t dup_reg = {0, 3, 0, 2};
+    uint32_t dup_states[2] = {0, 200};
+    cmss_seed_payload_hdr_t dup_hdr = hdr;
+    dup_hdr.seed_len = 4;
+    dup_hdr.region_count = 1;
+    dup_hdr.total_state_entries = 2;
+    CHECK(cmss_client_send_bootstrap_seed(&c0, &dup_hdr, (const uint8_t *)"ping", &dup_reg, dup_states) == IPC_OK);
+    CHECK(cmss_client_send_bootstrap_seed(&c0, &dup_hdr, (const uint8_t *)"ping", &dup_reg, dup_states) == IPC_BUSY);
+    c0.failed = 0; __atomic_store_n(&s->ipc_failed, 0, __ATOMIC_RELEASE);
+    CHECK(cmss_client_send_bootstrap_done(&c0, 3, 1, 4) == IPC_BUSY);
+    c0.failed = 0; __atomic_store_n(&s->ipc_failed, 0, __ATOMIC_RELEASE);
+    CHECK(master.service() == IPC_OK);
+    CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+    /* Replay already-accepted BOOTSTRAP_SEED request_id: idempotent ACK, no duplicate pool entry. */
+    size_t pool_before = master.global_pool.size();
+    cmss_slot_ref_t dup_ref{(uint32_t)(sizeof(dup_hdr) + 4 + sizeof(dup_reg) + sizeof(dup_states)), 0};
+    mss_message_t replay{};
+    replay.cmd = BOOTSTRAP_SEED; replay.from = 0; replay.to = -1;
+    replay.request_id = c0.next_bootstrap_request; replay.len = sizeof(dup_ref);
+    memcpy(replay.data, &dup_ref, sizeof(dup_ref));
+    CHECK(slave_send(&s->msg_que, &replay, message_real_length(&replay)) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    CHECK(master.global_pool.size() == pool_before);
+    mss_message_t ack{};
+    CHECK(slave_try_fetch(&s->ring_bufs[0], &ack) == IPC_OK && ack.cmd == BOOTSTRAP_ACK && ack.request_id == replay.request_id);
+  }
+
+  /* 5) BOOTSTRAP_DONE publishes bootstrap_ready == READY and duplicate DONE is idempotent. */
+  CHECK(cmss_client_send_bootstrap_done(&c0, 3, 1, 4) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  CHECK(shared_data_bootstrap_state(s) == CMSS_BOOTSTRAP_READY);
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+  {
+    cmss_bootstrap_done_t done_dup{3, 1, 4};
+    mss_message_t replay{};
+    replay.cmd = BOOTSTRAP_DONE; replay.from = 0; replay.to = -1;
+    replay.request_id = c0.next_bootstrap_request; replay.len = sizeof(done_dup);
+    memcpy(replay.data, &done_dup, sizeof(done_dup));
+    CHECK(slave_send(&s->msg_que, &replay, message_real_length(&replay)) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    mss_message_t ack{};
+    CHECK(slave_try_fetch(&s->ring_bufs[0], &ack) == IPC_OK && ack.cmd == BOOTSTRAP_ACK && ack.request_id == replay.request_id);
+  }
+
+  /* 6) Corrupted out-of-bounds region in slot is rejected. */
+  size_t cap = 0;
+  uint8_t *slot = shared_data_uplink_slot(s, 0, &cap);
+  CHECK(slot && cap == CMSS_PAYLOAD_SLOT_SIZE);
+  cmss_seed_payload_hdr_t bad_hdr = hdr;
+  bad_hdr.seed_len = 4;
+  bad_hdr.region_count = 1;
+  bad_hdr.total_state_entries = 0;
+  cmss_wire_region_t bad_reg = {0, 99, 0, 0};
+  memcpy(slot, &bad_hdr, sizeof(bad_hdr));
+  memcpy(slot + sizeof(bad_hdr), "abcd", 4);
+  memcpy(slot + sizeof(bad_hdr) + 4, &bad_reg, sizeof(bad_reg));
+  cmss_slot_ref_t ref{(uint32_t)(sizeof(bad_hdr) + 4 + sizeof(bad_reg)), 0};
+  mss_message_t bad_msg{};
+  bad_msg.cmd = BOOTSTRAP_SEED; bad_msg.from = 0; bad_msg.to = -1;
+  bad_msg.request_id = ++c0.next_bootstrap_request; bad_msg.len = sizeof(ref);
+  memcpy(bad_msg.data, &ref, sizeof(ref));
+  CHECK(slave_send(&s->msg_que, &bad_msg, message_real_length(&bad_msg)) == IPC_OK);
+  CHECK(master.service() == IPC_INVALID);
+
+  ipc_pending_clear(&c0.pending);
+  shared_data_dtor(3, s);
+  CHECK(!munmap(s, total));
+
+  /* 7) Non-empty pool with only sentinel state {0} (state_count == 1) in state-aware mode
+        must NOT populate global_states and must fail fast on BOOTSTRAP_DONE. */
+  CHECK(!mkdir("sub2", 0700));
+  CHECK(!chdir("sub2"));
+  CHECK(!mkdir("master", 0700));
+  size_t total2 = shared_data_total_size(2);
+  auto *s2 = (shared_data_t *)mmap(nullptr, total2, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(s2 != MAP_FAILED);
+  shared_data_init_sized(2, s2, total2);
+  master_session m2_sess(s2);
+  configure(m2_sess);
+  auto c2 = local(s2, 0);
+  cmss_wire_region_t sentinel_reg = {0, 4, 0, 1};
+  uint32_t sentinel_state[1] = {0};
+  cmss_seed_payload_hdr_t sentinel_hdr = hdr;
+  sentinel_hdr.seed_len = 5;
+  sentinel_hdr.region_count = 1;
+  sentinel_hdr.total_state_entries = 1;
+  CHECK(cmss_client_send_bootstrap_seed(&c2, &sentinel_hdr, (const uint8_t *)"hello", &sentinel_reg, sentinel_state) == IPC_OK);
+  CHECK(m2_sess.service() == IPC_OK);
+  CHECK(cmss_client_try_fetch(&c2, &unused) == IPC_EMPTY && c2.pending.bytes == 0);
+  CHECK(m2_sess.global_pool.size() == 1 && m2_sess.global_states.empty());
+  CHECK(cmss_client_send_bootstrap_done(&c2, 1, 1, 0) == IPC_OK);
+  CHECK(m2_sess.service() == IPC_INVALID);
+  CHECK(shared_data_bootstrap_state(s2) == CMSS_BOOTSTRAP_FAILED);
+  CHECK(shared_data_failed(s2));
+  ipc_pending_clear(&c2.pending);
+  shared_data_dtor(2, s2);
+  CHECK(!munmap(s2, total2));
+  puts("PASS: bootstrap pool ingests 1MiB/multi-region seeds, deduplicates, exports master/, gates readiness, rejects bad slots/zero-state");
+}
 int main(int argc,char **argv) {
   CHECK(argc==3);alarm(15);std::string path=std::string(argv[2])+"/ipc-session-XXXXXX";
   CHECK(mkdtemp(path.data()));CHECK(!chdir(path.c_str()));CHECK(!mkdir("master",0700));
@@ -170,6 +353,7 @@ int main(int argc,char **argv) {
   if(!strcmp(argv[1],"saturation"))saturation(s);
   else if(!strcmp(argv[1],"duplicates"))duplicates(s);
   else if(!strcmp(argv[1],"mixed"))mixed_confirmations(s);
+  else if(!strcmp(argv[1],"bootstrap"))bootstrap();
   else { CHECK(!strcmp(argv[1],"limits"));limits(s); }
   shared_data_dtor(3,s);CHECK(!munmap(s,sizeof(*s)));return 0;
 }

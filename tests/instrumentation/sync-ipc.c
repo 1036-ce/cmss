@@ -10,7 +10,7 @@ int main(int argc, char **argv) {
   int sid = atoi(argv[2]);
   if (sid < 0 || sid >= MAX_PROCESS_CNT) return 2;
   shm_info_t mapping;
-  if (!shm_lookup(cmss_shm_name(), sizeof(shared_data_t), &mapping)) return 2;
+  if (!shm_lookup_shared(cmss_shm_name(), &mapping)) return 2;
   shared_data_t *shared = (shared_data_t *)mapping.data;
   if (shared_data_error(shared, mapping.size, NULL, true)) { shm_dtor(&mapping); return 2; }
   bool ok = true;

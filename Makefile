@@ -85,6 +85,7 @@ test-task-resources: $(OUT)/checks/test-task-resources
 	$< headers $(OUT)/checks
 	$< archive $(OUT)/checks
 	$< outputs $(OUT)/checks
+	$< payload-slots $(OUT)/checks
 $(OUT)/checks/test-task-resources: tests/instrumentation/test-task-resources.cpp $(OBJ)/src/cmss/master.o $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ -lcrypto -pthread
@@ -93,7 +94,7 @@ test-ipc-processes: $(OUT)/checks/cmss-ipc $(OUT)/checks/ipc-client
 	python3 tests/e2e/test_ipc.py --binaries $(OUT) $(IPC_ARGS)
 $(OUT)/checks/cmss-ipc: $(OBJ)/src/cmss/cmss.o $(OBJ)/src/cmss/master.o $(SUPERVISOR) $(COMMON) $(OBJ)/tests/instrumentation/ipc-controller.o
 	@mkdir -p $(@D)
-	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto -Wl,--wrap=shared_data_init -Wl,--wrap=ring_buf_push_msg
+	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto -Wl,--wrap=shared_data_init_sized -Wl,--wrap=ring_buf_push_msg
 $(OUT)/checks/ipc-client: tests/instrumentation/ipc-client.c $(OBJ)/src/afl/fuzz/cmss_client.o $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
@@ -104,6 +105,7 @@ test-ipc: $(OUT)/checks/test-ipc $(OUT)/checks/test-ipc-session
 	$(OUT)/checks/test-ipc-session duplicates $(OUT)/checks
 	$(OUT)/checks/test-ipc-session mixed $(OUT)/checks
 	$(OUT)/checks/test-ipc-session limits $(OUT)/checks
+	$(OUT)/checks/test-ipc-session bootstrap $(OUT)/checks
 $(OUT)/checks/test-ipc: tests/instrumentation/test-ipc.c $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread

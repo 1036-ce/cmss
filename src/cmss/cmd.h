@@ -6,5 +6,8 @@ typedef enum {
   ARGS_ENSURE,
   SYNC_SEED,
   SEED_ENSURE,
+  BOOTSTRAP_SEED,
+  BOOTSTRAP_DONE,
+  BOOTSTRAP_ACK,
 } cmd_t;
 

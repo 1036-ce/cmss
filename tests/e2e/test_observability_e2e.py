@@ -159,7 +159,7 @@ def run_case(args, root, mode):
             (qdir / "id:900002,bad").write_bytes(bad_seed)
             ipc("notify", 0, "source/queue/id:900001,good", 1)
             ipc("notify", 0, "source/queue/id:900002,bad", 2)
-            wait_for(lambda: len(list((runtime / "master").iterdir())) == 2, 5, "two seeds archived")
+            wait_for(lambda: len([p for p in (runtime / "master").iterdir() if p.is_file() and p.name.startswith("seed:")]) == 2, 5, "two seeds archived")
             (runtime / f"test-sync-release-{receiver_pid}").touch()
             wait_for(lambda: ("paths_imported=1" in slave1_log.read_text() and
                               "reject sync seed" in slave1_log.read_text()),

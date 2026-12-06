@@ -23,6 +23,7 @@ const char *cmss_shm_name(void);
 bool shm_init(const char* name, size_t size, shm_info_t *shm_info);
 
 bool shm_lookup(const char* name, size_t expected_size, shm_info_t *shm_info);
+bool shm_lookup_shared(const char* name, shm_info_t *shm_info);
 void shm_describe(const char *name);
 
 void shm_send(shm_info_t* const shm_info, const char* data, const int len);

@@ -10,9 +10,10 @@
 #include "ring_buffer.h"
 #include "msg_queue.h"
 #include "cvg_map.h"
+#include "seed_payload.h"
 
 #define CMSS_SHARED_MAGIC UINT64_C(0x434d53535441534b)
-#define CMSS_SHARED_VERSION 4u
+#define CMSS_SHARED_VERSION 5u
 typedef struct {
   uint64_t magic, total_size;
   uint32_t version, header_size, ready, instance_count;
@@ -60,6 +61,8 @@ typedef struct shared_data_t {
   int sid;
   int slave_count, ipc_failed, stopping;
   uint32_t registered_instances;
+  uint32_t payload_slot_size;
+  uint32_t bootstrap_ready;
   sem_t sid_mtx;
   cmss_instance_slot_t slots[MAX_PROCESS_CNT];
   cmss_instance_metrics_t metrics[MAX_PROCESS_CNT];
@@ -69,7 +72,13 @@ typedef struct shared_data_t {
   pid_t coverage_finalized[MAX_PROCESS_CNT];
 } shared_data_t;
 
+size_t shared_data_total_size(int slave_cnt);
 void shared_data_init(const int slave_cnt, shared_data_t* shada);
+void shared_data_init_sized(const int slave_cnt, shared_data_t* shada, size_t mapped_size);
+uint8_t *shared_data_uplink_slot(shared_data_t *shada, int sid, size_t *cap_out);
+uint8_t *shared_data_downlink_slot(shared_data_t *shada, int sid, size_t *cap_out);
+uint32_t shared_data_bootstrap_state(const shared_data_t *shada);
+void shared_data_set_bootstrap_state(shared_data_t *shada, uint32_t state);
 
 void shared_data_dtor(const int slave_cnt, shared_data_t* shada);
 

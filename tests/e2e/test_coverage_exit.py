@@ -130,8 +130,10 @@ def run_case(args, output):
                     raise RuntimeError("Fuzzer forked before the early-stop barrier")
             result["stopped_before_first_fork"] = True
         elif args.phase == "initialization":
-            wait_for(lambda: (case.runtime / "process.log").read_bytes().count(
-                b"Attempting dry run") >= 4, 20, "initial seed coverage")
+            wait_for(lambda: (
+                (case.runtime / "process.log").read_bytes().count(b"Attempting dry run") >= 2 and
+                (case.runtime / "process.log").read_bytes().count(b"probing local target") >= 1
+            ), 20, "initial seed coverage")
             if any(b"into fuzzing loop" in path.read_bytes()
                    for path in case.runtime.glob("slave*.log")):
                 raise RuntimeError("Initialization stop was too late")

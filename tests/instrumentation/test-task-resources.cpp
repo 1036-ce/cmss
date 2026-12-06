@@ -120,6 +120,54 @@ static void outputs(void) {
   CHECK(!cvg_map_dump_exclusive(&map,"cvg_map.tmp"));CHECK(read_file("cvg_map.tmp")=="prior-map");
   puts("PASS: all reserved outputs and dangling symlinks retained; exclusive task-root guard and bitmap creation");
 }
+static void payload_slots(void) {
+  CHECK(shared_data_total_size(0) == 0);
+  CHECK(shared_data_total_size(MAX_PROCESS_CNT + 1) == 0);
+  size_t total3 = shared_data_total_size(3);
+  CHECK(total3 > sizeof(shared_data_t));
+  CHECK(total3 < 64u * 1024u * 1024u);
+  auto name = object_name("slots");
+  shm_info_t owner{}, reader{};
+  CHECK(shm_init(name.c_str(), total3, &owner));
+  auto *s = (shared_data_t *)owner.data;
+  shared_data_init_sized(3, s, owner.size);
+  CHECK(!shared_data_failed(s));
+  CHECK(!shared_data_error(s, owner.size, s->header.task_id, true));
+  CHECK(s->payload_slot_size == CMSS_PAYLOAD_SLOT_SIZE);
+  CHECK(shm_lookup_shared(name.c_str(), &reader));
+  CHECK(reader.size == total3);
+  auto *rs = (shared_data_t *)reader.data;
+  CHECK(!shared_data_error(rs, reader.size, s->header.task_id, true));
+  size_t cap = 0;
+  CHECK(shared_data_uplink_slot(s, -1, &cap) == nullptr && cap == 0);
+  CHECK(shared_data_uplink_slot(s, 3, &cap) == nullptr && cap == 0);
+  CHECK(shared_data_downlink_slot(s, 3, &cap) == nullptr && cap == 0);
+  for (int sid = 0; sid < 3; ++sid) {
+    size_t ucap = 0, dcap = 0;
+    uint8_t *up = shared_data_uplink_slot(s, sid, &ucap);
+    uint8_t *dn = shared_data_downlink_slot(s, sid, &dcap);
+    CHECK(up && dn && ucap == CMSS_PAYLOAD_SLOT_SIZE && dcap == CMSS_PAYLOAD_SLOT_SIZE);
+    CHECK(up != dn);
+    up[0] = (uint8_t)(0x10 + sid);
+    up[ucap - 1] = (uint8_t)(0x20 + sid);
+    dn[0] = (uint8_t)(0x30 + sid);
+    dn[dcap - 1] = (uint8_t)(0x40 + sid);
+  }
+  for (int sid = 0; sid < 3; ++sid) {
+    size_t ucap = 0, dcap = 0;
+    uint8_t *up = shared_data_uplink_slot(rs, sid, &ucap);
+    uint8_t *dn = shared_data_downlink_slot(rs, sid, &dcap);
+    CHECK(up[0] == (uint8_t)(0x10 + sid) && up[ucap - 1] == (uint8_t)(0x20 + sid));
+    CHECK(dn[0] == (uint8_t)(0x30 + sid) && dn[dcap - 1] == (uint8_t)(0x40 + sid));
+  }
+  /* Truncated mapping must be rejected by shared_data_error(). */
+  CHECK(shared_data_error(s, sizeof(shared_data_t), s->header.task_id, false) != nullptr);
+  CHECK(shm_dtor(&reader));
+  shared_data_dtor(3, s);
+  CHECK(shm_dtor(&owner));
+  CHECK(!exists(name.c_str()));
+  puts("PASS: dynamic per-instance payload slots sized under 64MiB, isolated, validated, and cleanly unlinked");
+}
 int main(int argc,char **argv) {
   if(argc==3&&!strcmp(argv[1],"orphan")) {
     CHECK(!chdir(argv[2]));task_root_guard root;CHECK(root.acquire(2));
@@ -137,6 +185,7 @@ int main(int argc,char **argv) {
     CHECK(std::filesystem::current_path().string().size()>FILE_NAME_SIZE);
   }
   if(!strcmp(argv[1],"ownership"))ownership();else if(!strcmp(argv[1],"headers"))headers();
-  else if(!strcmp(argv[1],"archive"))archive();else{CHECK(!strcmp(argv[1],"outputs"));outputs();}
+  else if(!strcmp(argv[1],"archive"))archive();else if(!strcmp(argv[1],"payload-slots"))payload_slots();
+  else{CHECK(!strcmp(argv[1],"outputs"));outputs();}
   return 0;
 }

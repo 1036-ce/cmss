@@ -102,7 +102,7 @@ def run_case(args, output, phase):
         ipc("notify", 0, seed_name)
         wait_for(lambda: int(ipc("pending", 1)) > 0, 5, "master broadcast queued for receiver")
         result["notification_pending_before_entry"] = True
-        archives = [p for p in (case.runtime / "master").iterdir() if p.read_bytes() == sample]
+        archives = [p for p in (case.runtime / "master").iterdir() if p.is_file() and p.name.startswith("seed:") and p.read_bytes() == sample]
         if len(archives) != 1: raise RuntimeError("Expected one completed master archive before publication")
         published_name = archives[0].relative_to(case.runtime).as_posix()
         if len(published_name.encode()) >= 128: raise RuntimeError("Archive path exceeds wire capacity")
@@ -154,7 +154,7 @@ def run_case(args, output, phase):
             wait_for(lambda: duplicate in receiver_log.read_text(), 8, "duplicate import rejection")
             if sum(p.is_file() and p.read_bytes()==sample for p in queue.iterdir()) != 1:
                 raise RuntimeError("Duplicate sample was enqueued twice")
-            archive = list((case.runtime / "master").iterdir())
+            archive = [p for p in (case.runtime / "master").iterdir() if p.is_file() and p.name.startswith("seed:")]
             if not any(p.read_bytes() == sample for p in archive):
                 raise RuntimeError("Master archive is not raw/binary-safe")
             result.update(actual_wire_equal=True, duplicate_rejected=True, queue_sample_count=1)

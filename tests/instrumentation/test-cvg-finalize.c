@@ -19,11 +19,12 @@ int main(int argc, char **argv) {
   if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--snapshot")) {
     shm_info_t mapping;
     if (argc == 4) {
-      mapping.fd = atoi(argv[3]); mapping.size = sizeof(shared_data_t);
-      struct stat st; REQUIRE(!fstat(mapping.fd, &st) && st.st_size == mapping.size);
+      mapping.fd = atoi(argv[3]);
+      struct stat st; REQUIRE(!fstat(mapping.fd, &st) && st.st_size >= (off_t)sizeof(shared_data_t));
+      mapping.size = (size_t)st.st_size;
       mapping.data = mmap(NULL, mapping.size, PROT_READ, MAP_SHARED, mapping.fd, 0);
       REQUIRE(mapping.data != MAP_FAILED);
-    } else REQUIRE(shm_lookup(cmss_shm_name(), sizeof(shared_data_t), &mapping));
+    } else REQUIRE(shm_lookup_shared(cmss_shm_name(), &mapping));
     shared_data_t *data = (shared_data_t *)mapping.data;
     pid_t first = shared_data_finalized_pid(data, 0);
     pid_t second = shared_data_finalized_pid(data, 1);

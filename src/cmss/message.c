@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include "args.h"
 #include "seed_info.h"
+#include "seed_payload.h"
 
 int message_real_length(const mss_message_t *msg) {
   if (msg->len < 0 || msg->len > MESSAGE_SIZE) return -1;
@@ -38,6 +39,14 @@ ipc_status_t message_validate(const mss_message_t *msg, int frame_length, int co
           msg->len != sizeof(seed_info_t) || !msg->data[0] ||
           !memchr(msg->data, 0, sizeof(seed_info_t))) return IPC_INVALID;
       return IPC_OK;
+    case BOOTSTRAP_SEED:
+      return (from_slave && msg->from == 0 && msg->len == (int)sizeof(cmss_slot_ref_t))
+                 ? IPC_OK : IPC_INVALID;
+    case BOOTSTRAP_DONE:
+      return (from_slave && msg->from == 0 && msg->len == (int)sizeof(cmss_bootstrap_done_t))
+                 ? IPC_OK : IPC_INVALID;
+    case BOOTSTRAP_ACK:
+      return (from_master && msg->to == 0 && !msg->len) ? IPC_OK : IPC_INVALID;
     default: return IPC_INVALID;
   }
 }

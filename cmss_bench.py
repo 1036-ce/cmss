@@ -9,7 +9,7 @@ import sys
 import json
 import threading
 
-from bench.common import union_ipsm
+from bench.common import union_ipsm, interesting_seeds
 from bench.common.config import ConfigError, SUPPORTED_TARGETS, image_name, load
 from bench.common.images import Blocked, rebuild
 from bench.common.execution import new_output, run
@@ -84,6 +84,21 @@ def rebuild_all(targets, tag, jobs, output):
         row["status"] == "BLOCKED" for row in rows.values()) else 0
 
 
+def dedup(directory, resume=False, output=None, tag="latest"):
+    try:
+        code = interesting_seeds.run(directory, resume=resume, output_root=output, tag=tag)
+        print(f"[dedup] exit: {code}", flush=True)
+        return code
+    except interesting_seeds.SelectionBlocked as error:
+        print(f"[dedup] BLOCKED: {error}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"[dedup] FAIL: {error}", file=sys.stderr)
+        return 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -103,8 +118,15 @@ def main(argv=None):
     bench.add_argument("--output")
     union = tasks.add_parser("union-ipsm", help="Export a recorded CMSS state graph or merge legacy instance graphs offline")
     union.add_argument("directory", type=Path, help="Run directory containing runtime/")
+    seeds = tasks.add_parser("dedup", help="Select master queue seeds using AFLNet admission and calibration rules")
+    seeds.add_argument("directory", help="Completed experiment directory containing request.json, result.json and runtime/master/")
+    seeds.add_argument("--resume", action="store_true", help="Continue a compatible analysis checkpoint")
+    seeds.add_argument("--output", help="Output root (default: <directory>/catalog)")
+    seeds.add_argument("--tag", default="latest", help="Local fallback CMSS image tag if the original image is missing")
     args = parser.parse_args(argv)
     try:
+        if args.task == "dedup":
+            return dedup(args.directory, args.resume, args.output, args.tag)
         if args.task == "union-ipsm":
             return union_ipsm.run(args.directory)
         if args.task == "rebuild" and args.jobs is not None:

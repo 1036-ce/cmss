@@ -1,0 +1,826 @@
+"""Offline selection ordering, evidence integrity and resumable observation policy."""
+
+import contextlib
+import copy
+import fcntl
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import struct
+import tempfile
+import unittest
+from unittest import mock
+
+import cmss_bench
+from bench.common import config, interesting_seeds as select
+
+
+def bitmap(*entries):
+    data = bytearray(64)
+    for position, count_class in entries:
+        data[position] = count_class
+    return bytes(data)
+
+
+def failure(kind="timeout"):
+    return {"kind": kind, "feedback_valid": False, "cleanup_complete": True, "bitmap": None, "complete": True}
+
+
+class FakeBackend:
+    def __init__(self, feedback):
+        self.feedback = copy.deepcopy(feedback)
+        self.calls, self.budgets, self.closed = [], [], 0
+
+    def preflight(self, context):
+        return {"map_size": 64}
+
+    def recover(self, context, analysis, fingerprint):
+        pass
+
+    def close(self):
+        self.closed += 1
+
+    def measure(self, context, item, role, analysis, fingerprint):
+        self.calls.append((item["sha256"], role))
+        self.budgets.append(context["timeout"])
+        sample = analysis / "inputs" / (item["id"] + ".raw")
+        assert select.sha(sample.read_bytes()) == item["sha256"]
+        values = self.feedback[item["sha256"]]
+        value = values.pop(0) if len(values) > 1 or isinstance(values[0], BaseException) else values[0]
+        if isinstance(value, BaseException):
+            raise value
+        if isinstance(value, dict):
+            return value
+        directory = analysis / "evidence" / item["id"] / role
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "bitmap.bin.gz"
+        path.write_bytes(gzip.compress(value, mtime=0))
+        return {"kind": "normal", "feedback_valid": True, "cleanup_complete": True, "complete": True,
+                "bitmap": {"path": str(path.relative_to(analysis)), "sha256": select.sha(value), "size": len(value)}}
+
+
+class Fixture:
+    def __init__(self, root, records=None, instances=3):
+        self.root, self.hashes, self.names = root, {}, {}
+        self.directory = root / "runtime/master/replayable-queue"
+        self.directory.mkdir(parents=True)
+        (root / "runtime/master/queue").mkdir()
+        self.config = copy.deepcopy(config.load("bftpd"))
+        self.config["bench"]["instances"] = instances
+        self.request = {"target": "bftpd", "config": self.config}
+        self.result = {"status": "FAIL", "finished_at": "2026-12-11T00:00:00+00:00", "config": self.config,
+                       "image_id": "sha256:" + "a" * 64, "image_metadata": {"context_sha256": "b" * 64},
+                       "container_removed": True}
+        for name, initial, queue_id, slot in records or [("initial", True, 0, 0), ("candidate", False, 1, 0)]:
+            filename = f"id:{queue_id:06d}," + ("orig" if initial else "src") + f":sid{slot}"
+            self.names[name] = filename
+            self.add(filename, [name.encode()])
+            self.hashes[name] = select.sha((self.directory / filename).read_bytes())
+        self.save()
+
+    def add(self, filename, parts):
+        data = b"".join(struct.pack("<I", len(p)) + p for p in parts)
+        (self.directory / filename).write_bytes(data)
+        (self.root / "runtime/master/queue" / filename).write_bytes(b"".join(parts))
+
+    def save(self):
+        for name, value in (("request.json", self.request), ("result.json", self.result)):
+            (self.root / name).write_text(json.dumps(value))
+
+    def backend(self, feedback):
+        return FakeBackend({self.hashes[name]: values for name, values in feedback.items()})
+
+    def report(self):
+        return select.read_json(self.root / "catalog/interesting_seed_analysis/report.json")
+
+    def run(self, backend, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return select.run(self.root, backend=backend, **kwargs)
+
+
+class DedupCommandTests(unittest.TestCase):
+    def invoke(self, argv):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return cmss_bench.main(["dedup", *map(str, argv)])
+
+
+    def test_dispatch_uses_directory_resume_output_and_tag_and_preserves_exit_codes(self):
+        for code in (0, 1, 2, 130):
+            with self.subTest(code=code), mock.patch.object(select, "run", return_value=code) as run, \
+                    mock.patch.object(cmss_bench, "load", side_effect=AssertionError("current config used")), \
+                    mock.patch.object(cmss_bench, "image_name", side_effect=AssertionError("tag used")):
+                self.assertEqual(self.invoke(["all", "--resume", "--output", "chosen-output"]), code)
+                run.assert_called_once_with("all", resume=True, output_root="chosen-output", tag="latest")
+
+
+    def test_explicit_fallback_tag_is_forwarded(self):
+        with mock.patch.object(select, "run", return_value=0) as run:
+            self.assertEqual(self.invoke(["folder", "--tag", "zsq"]), 0)
+            run.assert_called_once_with("folder", resume=False, output_root=None, tag="zsq")
+
+
+    def test_removed_options_and_missing_directory_are_parser_errors(self):
+        for argv in ([], ["folder", "--timeout", "1"], ["folder", "--output-root", "out"],
+                     ["folder", "--instances", "3"]):
+            with self.subTest(argv=argv), mock.patch.object(select, "run") as run:
+                with self.assertRaises(SystemExit) as caught:
+                    self.invoke(argv)
+                self.assertEqual(caught.exception.code, 2)
+                run.assert_not_called()
+
+
+    def test_invalid_fallback_tag_blocks_before_docker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            with mock.patch.object(select, "DockerBackend") as backend:
+                self.assertEqual(self.invoke([f.root, "--tag", "../bad"]), 2)
+                backend.assert_not_called()
+
+
+    def test_blocked_execution_failure_and_interrupt_keep_distinct_exit_codes(self):
+        for error, code in ((select.SelectionBlocked("invalid metadata"), 2), (OSError("disk error"), 1),
+                            (ValueError("invalid execution"), 1), (RuntimeError("worker error"), 1),
+                            (KeyboardInterrupt(), 130)):
+            with self.subTest(error=type(error)), mock.patch.object(select, "run", side_effect=error):
+                self.assertEqual(self.invoke(["folder"]), code)
+
+
+    def test_missing_metadata_or_unfinished_run_blocks_before_docker(self):
+        for missing in ("request.json", "result.json", "runtime/master/replayable-queue", None):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temporary:
+                f = Fixture(Path(temporary))
+                if missing == "runtime/master/replayable-queue":
+                    shutil.rmtree(f.directory)
+                elif missing:
+                    (f.root / missing).unlink()
+                else:
+                    f.result.pop("finished_at")
+                    f.save()
+                with mock.patch.object(select, "DockerBackend") as backend:
+                    self.assertEqual(self.invoke([f.root]), 2)
+                    backend.assert_not_called()
+                self.assertFalse((f.root / "catalog/interesting_seed_analysis").exists())
+
+
+
+
+class MasterQueueTests(unittest.TestCase):
+    def test_recorded_network_options_and_cmss_termination_default(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            args = f.config["bench"]["afl_fuzz_args"]
+            args += ["-l", "5061", "-W", "100", "-w", "2000"]
+            args[args.index("-D") + 1] = "20000"
+            f.save()
+            context = select.load_context(f.root)
+            self.assertEqual(context["replay_args"], ["FTP", "21", "100", "2000"])
+            self.assertEqual(context["client_source_port"], 5061)
+            self.assertEqual(context["server_delay_seconds"], .02)
+            self.assertNotIn("-K", args)
+            self.assertTrue(context["terminate_child"])
+
+    def test_scans_master_without_catalog_and_preserves_message_boundaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            f.add("id:000002,src:sid1", [b"candidate"])
+            f.add("id:000003,src:sid2", [b"can", b"didate"])
+            before = {p.relative_to(f.root): p.read_bytes() for p in f.root.rglob("*") if p.is_file()}
+            seeds = select.scan_seeds(select.load_context(f.root))
+            self.assertEqual(len(seeds), 3)
+            self.assertEqual(len(seeds[1]["sources"]), 2)
+            self.assertNotEqual(seeds[1]["sha256"], seeds[2]["sha256"])
+            backend = FakeBackend({s["sha256"]: [bitmap((i, 1))] for i, s in enumerate(seeds)})
+            self.assertEqual(f.run(backend), 0)
+            for path, data in before.items():
+                self.assertEqual((f.root / path).read_bytes(), data)
+            for item in seeds:
+                output = f.root / "catalog/unique_interesting_seed" / (item["sha256"] + ".raw")
+                data = output.read_bytes()
+                self.assertEqual(select.sha(data), output.stem)
+                self.assertEqual(data, (f.directory / item["paths"][0]).read_bytes())
+                self.assertTrue(select.messages(data))
+
+    def test_initial_alias_wins_and_queue_id_order_is_global(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary), [("a", False, 9, 0), ("b", False, 2, 2), ("c", True, 5, 0)])
+            f.add("id:000010,orig:sid0", [b"a"])
+            f.add("unknown", [b"last"])
+            seeds = select.scan_seeds(select.load_context(f.root))
+            self.assertEqual([s["id"] for s in seeds[:3]], [f.hashes["c"], f.hashes["a"], f.hashes["b"]])
+            self.assertTrue(seeds[-1]["order_degraded"])
+            self.assertTrue(seeds[1]["initial"])
+
+    def test_bad_pairs_are_blocked_before_docker_or_output_creation(self):
+        for kind in ("missing", "orphan", "mismatch", "truncated", "symlink", "empty"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                f = Fixture(Path(temporary))
+                replay = f.directory / f.names["initial"]
+                raw = f.root / "runtime/master/queue" / replay.name
+                if kind == "missing":
+                    replay.unlink()
+                elif kind == "orphan":
+                    raw.unlink()
+                elif kind == "mismatch":
+                    raw.write_bytes(b"wrong")
+                elif kind == "truncated":
+                    replay.write_bytes(b"\x01\x00")
+                elif kind == "symlink":
+                    raw.unlink()
+                    raw.symlink_to(replay)
+                else:
+                    replay.write_bytes(b"")
+                with mock.patch.object(select, "DockerBackend") as backend:
+                    with self.assertRaises(select.SelectionBlocked):
+                        select.run(f.root)
+                    backend.assert_not_called()
+                self.assertFalse((f.root / "catalog").exists())
+
+    def test_output_cannot_be_created_in_original_runtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            with self.assertRaisesRegex(select.SelectionBlocked, "outside"):
+                select.load_context(f.root, f.root / "runtime/master/queue")
+
+    def test_changed_input_blocks_resume_without_replaying(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            self.assertEqual(f.run(backend), 0)
+            calls = len(backend.calls)
+            f.add(f.names["candidate"], [b"changed"])
+            with self.assertRaisesRegex(select.SelectionBlocked, "incompatible"):
+                f.run(backend, resume=True)
+            self.assertEqual(len(backend.calls), calls)
+
+
+class SelectionTests(unittest.TestCase):
+    def test_calibration_updates_shared_feedback_and_rejected_candidate_is_not_calibrated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            names = ["initial", "count", "position", "redundant", "later"]
+            f = Fixture(Path(temporary), [(n, i == 0, i, 0) for i, n in enumerate(names)])
+            backend = f.backend({
+                "initial": [bitmap((0, 1)), bitmap((0, 2))],
+                "count": [bitmap((0, 2))],
+                "position": [bitmap((7, 1)), bitmap((8, 1))],
+                "redundant": [bitmap((0, 1))],
+                "later": [bitmap((8, 1))]})
+            self.assertEqual(f.run(backend), 0)
+            report = f.report()
+            self.assertEqual([r["primary"]["hnb"] for r in report["seeds"][1:]], [0, 2, 0, 0])
+            self.assertEqual(report["selected"], 1)
+            self.assertEqual(report["output_total"], 2)
+            self.assertTrue(report["baseline_complete"])
+            self.assertEqual(report["observed_positions"], 3)
+            self.assertEqual(report["calibration_executions"], 80)
+            self.assertEqual(report["variable_seeds"], 2)
+            self.assertIsNone(report["seeds"][1]["calibration"])
+            self.assertEqual(report["seeds"][2]["calibration"]["exec_cksum"],
+                             select.Calibration(False, bitmap((7, 1)), 2).checksum)
+            self.assertEqual(backend.budgets[:40], [5] * 40)
+            self.assertEqual(backend.budgets[42:82], [6.25] * 40)
+
+
+    def test_count_only_candidate_is_kept_and_initial_alias_copied_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            f.add("alias.raw", [b"initial"])
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((0, 2))]})
+            self.assertEqual(f.run(backend), 0)
+            report = f.report()
+            self.assertEqual(report["seeds"][1]["primary"]["hnb"], 1)
+            self.assertEqual(report["initial_copied"], 1)
+            self.assertEqual(report["selected"], 1)
+            self.assertEqual(len(backend.calls), 17)  # initial 8; candidate admission + 8
+            self.assertEqual(report["calibration_executions"], 16)
+            self.assertEqual({p.stem for p in (f.root / "catalog/unique_interesting_seed").iterdir()},
+                             set(f.hashes.values()))
+
+
+    def test_calibration_failure_keeps_candidate_and_feedback_already_committed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary), [("initial", True, 0, 0), ("candidate", False, 1, 0), ("later", False, 2, 0)])
+            backend = f.backend({"initial": [bitmap((0, 1))],
+                                 "candidate": [bitmap((1, 1)), bitmap((2, 1)), failure()],
+                                 "later": [bitmap((2, 1))]})
+            self.assertEqual(f.run(backend), 1)
+            report = f.report()
+            self.assertTrue(report["baseline_complete"])
+            self.assertEqual(report["selected"], 1)
+            self.assertEqual(report["calibration_failures"], 1)
+            self.assertEqual(report["seeds"][1]["calibration"]["fault"], "timeout")
+            self.assertEqual(report["seeds"][2]["primary"]["hnb"], 0)
+            self.assertEqual(report["observed_positions"], 3)
+
+
+    def test_initial_timeout_plus_skips_but_keeps_partial_feedback_and_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary), [("initial", True, 0, 0), ("good", True, 1, 0), ("candidate", False, 2, 0)])
+            args = f.config["bench"]["afl_fuzz_args"]
+            args[args.index("-t") + 1] = "5000+"
+            f.save()
+            backend = f.backend({"initial": [bitmap((0, 1)), failure()],
+                                 "good": [bitmap((1, 1))], "candidate": [bitmap((0, 1))]})
+            self.assertEqual(f.run(backend), 1)
+            report = f.report()
+            self.assertEqual(report["initial_actions"], ["skip", "accept"])
+            self.assertFalse(report["baseline_complete"])
+            self.assertEqual(report["initial_copied"], 2)
+            self.assertEqual(report["selected"], 0)
+            self.assertEqual(report["seeds"][2]["primary"]["hnb"], 0)
+
+
+    def test_initial_crash_timeout_and_no_instrumentation_follow_dry_run_policy(self):
+        for value, fault in ((failure(), "timeout"), (failure("crash"), "crash"), (bitmap(), "no_instrumentation")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                f = Fixture(Path(temporary))
+                backend = f.backend({"initial": [value]})
+                self.assertEqual(f.run(backend), 1)
+                report = f.report()
+                self.assertEqual(report["status"], "INCOMPLETE")
+                self.assertEqual(report["initial_actions"], ["fatal"])
+                self.assertIn(fault, report["reason"])
+                self.assertEqual(report["initial_copied"], 1)
+                calls = len(backend.calls)
+                self.assertEqual(f.run(backend, resume=True), 1)
+                self.assertEqual(len(backend.calls), calls)
+
+
+    def test_all_initials_skipped_stops_before_candidates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            f.config["bench"]["env"]["AFL_SKIP_CRASHES"] = ""
+            f.save()
+            backend = f.backend({"initial": [failure("crash")]})
+            self.assertEqual(f.run(backend), 1)
+            self.assertIn("All initial", f.report()["reason"])
+            self.assertEqual(f.report()["initial_actions"], ["skip"])
+
+
+    def test_no_novelty_initial_is_kept_and_empty_candidate_is_rejected_normally(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary), [("initial", True, 0, 0), ("same", True, 1, 0), ("candidate", False, 2, 0)])
+            backend = f.backend({"initial": [bitmap((0, 1))], "same": [bitmap((0, 1))], "candidate": [bitmap()]})
+            self.assertEqual(f.run(backend), 0)
+            report = f.report()
+            self.assertEqual(report["seeds"][1]["calibration"]["fault"], "no_new_bits")
+            self.assertTrue(report["baseline_complete"])
+            self.assertEqual(report["output_total"], 2)
+            self.assertEqual(report["selected"], 0)
+            self.assertEqual(report["primary_failures"], 0)
+
+
+    def test_fast_cal_is_read_from_run_environment_even_when_empty(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            f.config["bench"]["env"]["AFL_FAST_CAL"] = ""
+            f.save()
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            self.assertEqual(f.run(backend), 0)
+            self.assertEqual(len(backend.calls), 7)
+            self.assertTrue(f.report()["fast_cal"])
+
+
+    def test_resume_restores_mid_calibration_state_and_never_repeats_completed_observations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1)), bitmap((0, 2)), KeyboardInterrupt()]})
+            self.assertEqual(f.run(backend), 130)
+            report = f.report()
+            self.assertEqual(report["calibration_executions"], 2)
+            self.assertEqual(report["variable_positions"], 1)
+            resumed = f.backend({"initial": [bitmap((0, 2))], "candidate": [bitmap((0, 2))]})
+            self.assertEqual(f.run(resumed, resume=True), 0)
+            self.assertEqual(resumed.calls[0], (f.hashes["initial"], "calibration-3"))
+            self.assertEqual(len(resumed.calls), 39)
+            calls = len(resumed.calls)
+            before = (f.report()["virgin_sha256"], f.report()["var_bytes_sha256"])
+            self.assertEqual(f.run(resumed, resume=True), 0)
+            self.assertEqual(len(resumed.calls), calls)
+            self.assertEqual((f.report()["virgin_sha256"], f.report()["var_bytes_sha256"]), before)
+
+
+    def test_interrupt_after_candidate_copy_uses_cached_primary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            original = select.Selection.copy_selected
+            def interrupt(selection, item, snapshot):
+                original(selection, item, snapshot)
+                if not item["initial"]:
+                    raise KeyboardInterrupt
+            with mock.patch.object(select.Selection, "copy_selected", interrupt):
+                self.assertEqual(f.run(backend), 130)
+            self.assertEqual(len(backend.calls), 9)
+            self.assertEqual(f.run(backend, resume=True), 0)
+            self.assertEqual(len(backend.calls), 17)
+            self.assertEqual(backend.calls.count((f.hashes["candidate"], "primary")), 1)
+
+
+    def test_candidate_resume_keeps_primary_checksum_and_calibration_feedback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary), [("initial", True, 0, 0), ("candidate", False, 1, 0), ("later", False, 2, 0)])
+            backend = f.backend({"initial": [bitmap((0, 1))],
+                                 "candidate": [bitmap((1, 1)), bitmap((2, 1)), KeyboardInterrupt()]})
+            self.assertEqual(f.run(backend), 130)
+            partial = f.report()["seeds"][1]["calibration"]
+            self.assertEqual(partial["attempts"], 1)
+            self.assertEqual(partial["stage_max"], 40)
+            resumed = f.backend({"candidate": [bitmap((2, 1))], "later": [bitmap((2, 1))]})
+            self.assertEqual(f.run(resumed, resume=True), 0)
+            self.assertEqual(resumed.calls[0], (f.hashes["candidate"], "calibration-2"))
+            self.assertEqual(resumed.budgets[0], 6.25)
+            report = f.report()
+            self.assertEqual(report["seeds"][1]["calibration"]["exec_cksum"], partial["exec_cksum"])
+            self.assertEqual(report["seeds"][2]["primary"]["hnb"], 0)
+            self.assertEqual(report["observed_positions"], 3)
+
+
+    def test_failed_candidate_primary_never_calibrates_or_updates_feedback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary), [("initial", True, 0, 0), ("failed", False, 1, 0), ("later", False, 2, 0)])
+            backend = f.backend({"initial": [bitmap((0, 1))], "failed": [failure("crash")],
+                                 "later": [bitmap((1, 1))]})
+            self.assertEqual(f.run(backend), 1)
+            report = f.report()
+            self.assertEqual(report["primary_failures"], 1)
+            self.assertIsNone(report["seeds"][1]["calibration"])
+            self.assertEqual(report["seeds"][2]["primary"]["hnb"], 2)
+            self.assertEqual(report["selected"], 1)
+
+
+    def test_interrupt_after_initial_copy_resumes_without_observations_lost(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            original = select.Selection.copy_selected
+            def interrupt(selection, item, snapshot):
+                original(selection, item, snapshot)
+                if item["initial"]:
+                    raise KeyboardInterrupt
+            with mock.patch.object(select.Selection, "copy_selected", interrupt):
+                self.assertEqual(f.run(backend), 130)
+            self.assertEqual(len(backend.calls), 0)
+            self.assertEqual(f.run(backend, resume=True), 0)
+            self.assertEqual(len(backend.calls), 17)
+
+
+    def test_checkpoint_write_interruption_reconstructs_all_shared_maps(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1)), bitmap((0, 2))], "candidate": [bitmap((0, 2))]})
+            original, interrupted = select.Selection.save, []
+            def interrupt(selection):
+                if selection.state["rows"] and selection.state["rows"][0]["calibration"]["attempts"] == 2 and not interrupted:
+                    interrupted.append(True)
+                    raise KeyboardInterrupt
+                return original(selection)
+            with mock.patch.object(select.Selection, "save", interrupt):
+                self.assertEqual(f.run(backend), 130)
+            self.assertEqual(f.run(backend, resume=True), 0)
+            self.assertEqual(len(backend.calls), 41)
+            self.assertEqual(f.report()["selected"], 0)
+
+
+    def test_existing_outputs_changed_settings_and_old_checkpoints_are_blocked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            self.assertEqual(f.run(backend), 0)
+            with self.assertRaises(select.SelectionBlocked):
+                f.run(backend)
+            args = f.config["bench"]["afl_fuzz_args"]
+            original_timeout = args[args.index("-t") + 1]
+            args[args.index("-t") + 1] = "30000"
+            f.save()
+            with self.assertRaises(select.SelectionBlocked):
+                f.run(backend, resume=True)
+            args[args.index("-t") + 1] = original_timeout
+            f.save()
+            checkpoint = f.root / "catalog/interesting_seed_analysis/checkpoint.json"
+            state = select.read_json(checkpoint)
+            state["rule_version"] = 3
+            select.write_json(checkpoint, state)
+            with self.assertRaisesRegex(select.SelectionBlocked, "incompatible"):
+                f.run(backend, resume=True)
+
+
+    def test_corrupt_bitmap_checkpoint_and_active_lock_block_resume(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            self.assertEqual(f.run(backend), 0)
+            analysis = f.root / "catalog/interesting_seed_analysis"
+            with (analysis / ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(select.SelectionBlocked, "owns"):
+                    f.run(backend, resume=True)
+            checkpoint = analysis / "checkpoint.json"
+            original = checkpoint.read_bytes()
+            state = json.loads(original)
+            state["rows"][0]["calibration"]["stage_max"] = 40
+            select.write_json(checkpoint, state)
+            with self.assertRaisesRegex(select.SelectionBlocked, "evidence"):
+                f.run(backend, resume=True)
+            checkpoint.write_bytes(original)
+            descriptor = f.report()["seeds"][0]["calibration"]["observations"][0]["measurement"]["bitmap"]
+            path = analysis / descriptor["path"]
+            original_map = path.read_bytes()
+            path.write_bytes(gzip.compress(bitmap((5, 1))))
+            with self.assertRaisesRegex(select.SelectionBlocked, "checksum"):
+                f.run(backend, resume=True)
+            path.write_bytes(original_map[:8])
+            with self.assertRaisesRegex(select.SelectionBlocked, "bitmap evidence"):
+                f.run(backend, resume=True)
+
+
+    def test_missing_output_is_repaired_without_execution_and_orphans_removed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            self.assertEqual(f.run(backend), 0)
+            output = f.root / "catalog/unique_interesting_seed"
+            for path in output.iterdir():
+                path.unlink()
+            orphan = output / ("f" * 64 + ".raw")
+            orphan.write_bytes(b"orphan")
+            calls = len(backend.calls)
+            self.assertEqual(f.run(backend, resume=True), 0)
+            self.assertFalse(orphan.exists())
+            self.assertEqual(len(list(output.iterdir())), 2)
+            self.assertEqual(len(backend.calls), calls)
+
+
+    def test_output_override_and_preflight_failure_leave_originals_alone(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary) / "run")
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            out = Path(temporary) / "analysis"
+            self.assertEqual(f.run(backend, output_root=out), 0)
+            self.assertFalse((f.root / "catalog/interesting_seed_analysis").exists())
+            self.assertTrue((out / "interesting_seed_analysis/report.json").exists())
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({})
+            with mock.patch.object(backend, "preflight", side_effect=select.SelectionBlocked("missing image")):
+                with self.assertRaises(select.SelectionBlocked):
+                    f.run(backend)
+            self.assertFalse((f.root / "catalog/interesting_seed_analysis").exists())
+
+
+    def test_unavailable_worker_stops_and_resumes_unfinished_calibration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1))],
+                                 "candidate": [bitmap((1, 1)), select.BackendUnavailable("replacement not ready")]})
+            self.assertEqual(f.run(backend), 1)
+            self.assertEqual(f.report()["status"], "INCOMPLETE")
+            self.assertEqual(f.report()["selected"], 1)
+            resumed = f.backend({"candidate": [bitmap((1, 1))]})
+            self.assertEqual(f.run(resumed, resume=True), 0)
+            self.assertEqual(resumed.calls[0], (f.hashes["candidate"], "calibration-1"))
+            self.assertEqual(len(resumed.calls), 8)
+
+
+
+
+class ReplayImageTests(unittest.TestCase):
+    def test_target_termination_policy_comes_from_image_cmss_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            _, context, caps = self.prepare(Path(temporary))
+            caps["terminate_child"] = False
+            backend, calls = select.DockerBackend(), []
+            with mock.patch.object(select.shutil, "which", return_value="docker"), \
+                    mock.patch.object(backend, "execute", self.execute(context, caps, calls, True)):
+                backend.preflight(context)
+            self.assertFalse(context["terminate_child"])
+
+    def prepare(self, root, tag="latest"):
+        f = Fixture(root)
+        f.result["image_metadata"]["target_builds"] = {"variants": {"fuzz": {"sha256": "c" * 64}}}
+        f.save()
+        context = select.load_context(root, tag=tag)
+        caps = {"target": "bftpd", "context_sha256": "b" * 64,
+                "binary": context["config"]["bench"]["target"], "binary_sha256": "c" * 64,
+                "build_binary_sha256": "c" * 64, "map_size": 64, "terminate_child": True,
+                "semantics_sha256": select.semantics_sha256(*[(config.ROOT / name).read_text()
+                    for name in ("src/afl/fuzz/coverage.c", "src/common/config.h", "src/common/hash.h")]), "hash_arch": "x86_64-little"}
+        return f, context, caps
+
+
+    def execute(self, context, caps, calls, original_available, fallback_id="sha256:" + "d" * 64):
+        def command(argv, **kwargs):
+            calls.append(argv)
+            if argv[:3] == ["docker", "image", "ls"]:
+                return context["original_image_id"] + "\n" if original_available else ""
+            if argv[:3] == ["docker", "image", "inspect"]:
+                self.assertEqual(argv[3], context["fallback_image"])
+                if fallback_id is None:
+                    raise subprocess.CalledProcessError(1, argv)
+                return json.dumps([{"Id": fallback_id}])
+            if argv[:2] == ["docker", "run"]:
+                self.assertIn(context["image_id"], argv)
+                self.assertIn("--pull=never", argv)
+                return json.dumps(caps)
+            if argv[:2] == ["docker", "ps"]:
+                return ""  # Original container has been removed.
+            raise AssertionError(f"Unexpected command: {argv}")
+        return command
+
+
+    def test_existing_original_image_works_without_original_container(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f, context, caps = self.prepare(Path(temporary), tag="unused-tag")
+            context.update(container_id="f" * 64, container_removed=False)
+            backend, calls = select.DockerBackend(), []
+            with mock.patch.object(select.shutil, "which", return_value="docker"), \
+                    mock.patch.object(backend, "execute", self.execute(context, caps, calls, True)):
+                self.assertEqual(backend.preflight(context), caps)
+            self.assertEqual(context["image_source"], "original")
+            self.assertEqual(context["image_id"], f.result["image_id"])
+            self.assertFalse(any(c[:3] == ["docker", "image", "inspect"] for c in calls))
+            self.assertTrue(any(c[:2] == ["docker", "ps"] for c in calls))
+
+
+    def test_missing_original_uses_requested_tag_and_pins_its_image_id(self):
+        for tag in ("latest", "zsq"):
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as temporary:
+                f, context, caps = self.prepare(Path(temporary), tag)
+                caps.update(context_sha256="e" * 64, binary_sha256="f" * 64, build_binary_sha256="f" * 64)
+                context.update(container_id="f" * 64, container_removed=False)
+                backend, calls = select.DockerBackend(), []
+                with mock.patch.object(select.shutil, "which", return_value="docker"), \
+                        mock.patch.object(backend, "execute", self.execute(context, caps, calls, False)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(backend.preflight(context), caps)
+                self.assertIn(["docker", "image", "inspect", "cmss-bftpd:" + tag], calls)
+                self.assertEqual(context["image_id"], "sha256:" + "d" * 64)
+                self.assertEqual(context["original_image_id"], f.result["image_id"])
+                self.assertEqual(context["image_source"], "fallback")
+                self.assertFalse(any(c[:2] == ["docker", "ps"] for c in calls))
+
+
+    def test_missing_fallback_image_reports_rebuild_command_before_output_creation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f, context, caps = self.prepare(Path(temporary), "zsq")
+            backend, calls = select.DockerBackend(), []
+            with mock.patch.object(select.shutil, "which", return_value="docker"), \
+                    mock.patch.object(backend, "execute", self.execute(context, caps, calls, False, None)):
+                with self.assertRaisesRegex(select.SelectionBlocked, "rebuild bftpd --tag zsq"):
+                    f.run(backend, tag="zsq")
+            self.assertFalse((f.root / "catalog/interesting_seed_analysis").exists())
+            self.assertFalse(any(c[:2] == ["docker", "run"] for c in calls))
+
+
+    def test_docker_failure_does_not_trigger_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            _, context, _ = self.prepare(Path(temporary))
+            backend = select.DockerBackend()
+            with mock.patch.object(select.shutil, "which", return_value="docker"), \
+                    mock.patch.object(backend, "execute", side_effect=subprocess.CalledProcessError(1, ["docker", "image", "ls"])) as command:
+                with self.assertRaises(select.SelectionBlocked):
+                    backend.preflight(context)
+            self.assertEqual(command.call_count, 1)
+
+
+    def test_original_image_provenance_failure_does_not_trigger_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            _, context, caps = self.prepare(Path(temporary))
+            caps["context_sha256"] = "e" * 64
+            backend, calls = select.DockerBackend(), []
+            with mock.patch.object(select.shutil, "which", return_value="docker"), \
+                    mock.patch.object(backend, "execute", self.execute(context, caps, calls, True)):
+                with self.assertRaisesRegex(select.SelectionBlocked, "provenance disagree"):
+                    backend.preflight(context)
+            self.assertFalse(any(c[:3] == ["docker", "image", "inspect"] for c in calls))
+
+
+    def test_fallback_requires_correct_target_binary_metadata_and_afl_semantics(self):
+        for field, bad in (("target", "live555"), ("binary", "/wrong/binary"),
+                           ("build_binary_sha256", "f" * 64), ("context_sha256", "bad"),
+                           ("semantics_sha256", "e" * 64), ("hash_arch", "aarch64-little")):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temporary:
+                _, context, caps = self.prepare(Path(temporary))
+                caps[field] = bad
+                backend, calls = select.DockerBackend(), []
+                with mock.patch.object(select.shutil, "which", return_value="docker"), \
+                        mock.patch.object(backend, "execute", self.execute(context, caps, calls, False)):
+                    with self.assertRaises(select.SelectionBlocked):
+                        backend.preflight(context)
+
+
+    def test_retargeted_fallback_tag_cannot_resume_committed_observations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = f.backend({"initial": [bitmap((0, 1))], "candidate": [bitmap((1, 1))]})
+            def preflight(context):
+                context.update(image_id="sha256:" + "d" * 64, image_source="fallback")
+                return {"map_size": 64}
+            with mock.patch.object(backend, "preflight", side_effect=preflight):
+                self.assertEqual(f.run(backend, tag="zsq"), 0)
+                self.assertEqual(f.run(backend, tag="zsq", resume=True), 0)
+            report = f.report()
+            self.assertEqual(report["image_source"], "fallback")
+            self.assertEqual(report["fallback_image"], "cmss-bftpd:zsq")
+            self.assertEqual(report["original_image_id"], f.result["image_id"])
+            self.assertEqual(report["image_id"], "sha256:" + "d" * 64)
+            calls = len(backend.calls)
+            def changed(context):
+                context.update(image_id="sha256:" + "e" * 64, image_source="fallback")
+                return {"map_size": 64}
+            with mock.patch.object(backend, "preflight", side_effect=changed):
+                with self.assertRaisesRegex(select.SelectionBlocked, "incompatible"):
+                    f.run(backend, tag="zsq", resume=True)
+            self.assertEqual(len(backend.calls), calls)
+
+
+
+
+class DockerOwnershipTests(unittest.TestCase):
+    def test_uncertain_cleanup_removes_worker_and_next_seed_gets_new_generation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            context = select.load_context(f.root)
+            analysis = f.root / "catalog/interesting_seed_analysis"
+            (analysis / "control").mkdir(parents=True)
+            backend = select.DockerBackend()
+            backend.context, backend.analysis, backend.fingerprint = context, analysis, "fingerprint"
+            generations, removed = [], []
+            def start():
+                backend.generation = str(len(generations) + 1)
+                backend.container = "worker-" + backend.generation
+                generations.append(backend.generation)
+            def remove():
+                removed.append(backend.container)
+                backend.container = None
+            original = select.write_json
+            def reply(path, value):
+                original(path, value)
+                if path.name == "request.json":
+                    measurement = failure("infrastructure_error") if len(generations) == 1 else failure("timeout")
+                    measurement["cleanup_complete"] = len(generations) != 1
+                    original(analysis / "control/response.json", {"job_id": value["job_id"], "measurement": measurement})
+            items = select.scan_seeds(context)
+            with mock.patch.object(backend, "start", start), mock.patch.object(backend, "remove_container", remove), \
+                    mock.patch.object(select, "write_json", reply):
+                first = backend.measure(context, items[0], "primary", analysis, "fingerprint")
+                second = backend.measure(context, items[1], "primary", analysis, "fingerprint")
+            self.assertFalse(first["cleanup_complete"])
+            self.assertTrue(second["cleanup_complete"])
+            self.assertEqual(generations, ["1", "2"])
+            self.assertEqual(removed, ["worker-1"])
+
+
+    def test_interrupted_create_remembers_owned_name_for_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            backend = select.DockerBackend()
+            calls, created = [], []
+            def execute(argv, **kwargs):
+                calls.append(argv)
+                if argv[1] == "create":
+                    created.append(argv[argv.index("--name") + 1])
+                    raise KeyboardInterrupt
+                if argv[1] == "ps":
+                    return created[-1] + "\n"
+                if argv[1] == "inspect":
+                    return json.dumps([{"Image": f.result["image_id"], "Config": {"Labels": {
+                        "org.aflnet.seed-selection-owner": backend.owner()}}, "State": {"Running": False}}])
+                return ""
+            with mock.patch.object(backend, "preflight", return_value={"map_size": 64}), mock.patch.object(backend, "execute", execute):
+                self.assertEqual(f.run(backend), 130)
+            self.assertEqual(len(created), 1)
+            self.assertIn(["docker", "rm", "--force", created[0]], calls)
+            self.assertIsNone(backend.container)
+
+
+    def test_foreign_container_is_not_stopped_or_removed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary))
+            analysis = f.root / "catalog/interesting_seed_analysis"
+            analysis.mkdir(parents=True)
+            backend = select.DockerBackend()
+            context = select.load_context(f.root)
+            backend.context, backend.analysis, backend.fingerprint = context, analysis, "fingerprint"
+            name = "aflnet-seeds-" + "a" * 32
+            select.write_json(analysis / "container.json", {"name": name, "owner": backend.owner()})
+            calls = []
+            def execute(argv, **kwargs):
+                calls.append(argv)
+                if argv[1] == "ps":
+                    return name
+                if argv[1] == "inspect":
+                    return json.dumps([{"Image": "sha256:" + "f" * 64, "Config": {"Labels": {}}}])
+                raise AssertionError("Unexpected mutation")
+            try:
+                with mock.patch.object(backend, "execute", execute), self.assertRaisesRegex(select.SelectionBlocked, "foreign"):
+                    backend.recover(context, analysis, "fingerprint")
+            finally:
+                if backend.log:
+                    backend.log.close()
+            self.assertFalse(any(argv[1] in {"stop", "rm"} for argv in calls))
+
+

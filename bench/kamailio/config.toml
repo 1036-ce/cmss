@@ -2,7 +2,7 @@
 desc = "CMSS multi-instance kamailio SIP experiment"
 instances = 3
 cmss_args = []
-afl_fuzz_args = ["-i","{input_dir}","-N","udp://127.0.0.1/5060","-P","SIP","-l","5061","-D","50000","-t","5000","-m","none"]
+afl_fuzz_args = ["-i","{input_dir}","-N","udp://127.0.0.1/5060","-P","SIP","-l","5061","-t","5000","-m","none"]
 target = "/opt/kamailio-builds/fuzz/source/src/kamailio"
 target_args = ["-f","/opt/cmss-state/kamailio-basic.cfg","-L","/opt/kamailio-builds/fuzz/source/src/modules","-Y","/opt/cmss-state","-n","1","-D","-E"]
 workdir = "{run_dir}"
@@ -16,6 +16,7 @@ AFL_SKIP_CPUFREQ = "1"
 AFL_NO_AFFINITY = "1"
 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES = "1"
 CMSS_BENCH_TARGET = "kamailio"
+CMSS_TARGET_READY = "socket"
 
 [bench.coverage]
 desc = "Replay every unique structured queue sequence against the matching gcov build"

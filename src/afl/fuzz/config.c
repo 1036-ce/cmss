@@ -560,6 +560,8 @@ int check_ep_capability(cap_value_t cap, const char *filename) {
 
 
 void fuzz_parse_options(int argc, char **argv, u8 **extras_dir) {
+  if (cmss_target_ready_configure(getenv("CMSS_TARGET_READY")) != 0)
+    FATAL("Invalid CMSS_TARGET_READY (expected socket or unset)");
  s32 opt;
  u8 mem_limit_given=0;
   while ((opt = getopt(argc, argv, "+i:f:m:t:T:nCB:x:QN:D:W:w:e:P:Fc:l:")) > 0) {

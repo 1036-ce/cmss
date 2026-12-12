@@ -42,6 +42,55 @@ void run_cleanup_script(void) {
   }
 }
 
+static u64 readiness_now_us(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (u64)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
+/* Do not read the forkserver status: run_target() owns that completion. */
+static int wait_target_ready(void) {
+  u64 started = readiness_now_us();
+  for (;;) {
+    if (stop_soon) return 1;
+    if (child_timed_out) {
+      log_warn("target readiness timeout endpoint=%s:%u", net_ip, net_port);
+      return 1;
+    }
+    bool exited = false;
+    if (dumb_mode == 1 || no_forkserver) {
+      siginfo_t info = {0};
+      if (waitid(P_PID, child_pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0)
+        exited = info.si_pid == child_pid;
+      else if (errno != EINTR) goto error;
+    } else {
+      struct pollfd pfd = {.fd = fsrv_st_fd, .events = POLLIN};
+      int status = poll(&pfd, 1, 0);
+      if (status < 0 && errno != EINTR) goto error;
+      if (status > 0 && (pfd.revents & POLLNVAL)) { errno = EBADF; goto error; }
+      exited = status > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR));
+    }
+    if (exited) {
+      log_warn("target exited before socket readiness endpoint=%s:%u", net_ip, net_port);
+      return 1;
+    }
+    char reason[128];
+    int status = cmss_target_socket_ready(child_pid, net_protocol == PRO_TCP,
+                                          (char *)net_ip, net_port, reason, sizeof(reason));
+    if (status < 0) {
+      log_error("target socket readiness probe failed: %s", reason);
+      kill(child_pid, SIGKILL);
+      return 2;
+    }
+    if (status && (!server_wait || readiness_now_us() - started >= server_wait_usecs)) return 0;
+    usleep(1000);
+  }
+error:
+  log_error("target readiness process check failed: %s", strerror(errno));
+  if (child_pid > 0) kill(child_pid, SIGKILL);
+  return 2;
+}
+
 int send_over_network()
 {
   int n;
@@ -53,9 +102,6 @@ int send_over_network()
   run_cleanup_script();
   if (stop_soon || child_timed_out) return 0;
 
-  //Wait a bit for the server initialization
-  usleep(server_wait_usecs);
-
   //Clear the response buffer and reset the response buffer size
   if (response_buf) {
     ck_free(response_buf);
@@ -66,6 +112,14 @@ int send_over_network()
   if (response_bytes) {
     ck_free(response_bytes);
     response_bytes = NULL;
+  }
+  messages_sent = 0;
+
+  if (cmss_target_ready_socket) {
+    int status = wait_target_ready();
+    if (status) return status;
+  } else {
+    usleep(server_wait_usecs);
   }
 
   //Create a TCP/UDP socket

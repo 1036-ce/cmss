@@ -37,6 +37,7 @@
 #include "slave.h"
 #include "cmss_config.h"
 #include "log.h"
+#include "readiness.h"
 
 #include <stdio.h>
 #include <unistd.h>

@@ -31,14 +31,31 @@ TOOLS := afl-gcc afl-fuzz afl-replay aflnet-replay afl-showmap afl-tmin afl-gotc
 SCRIPTS := afl-plot afl-cmin afl-whatsup
 BINS := $(addprefix $(OUT)/,$(TOOLS) $(SCRIPTS))
 FUZZ_OBJ := $(patsubst %.c,$(OBJ)/%.o,$(wildcard src/afl/fuzz/*.c))
+.PHONY: test-target-ready-e2e
+test-target-ready-e2e: $(OUT)/cmss $(OUT)/cmss-launch $(OUT)/afl-fuzz $(OUT)/checks/ready-server
+	python3 tests/e2e/test_target_ready.py --binaries $(OUT) $(READY_ARGS)
+$(OUT)/checks/ready-delay.o: tests/instrumentation/ready-delay.c $(OBJ)/config
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+.PHONY: ready-llvm
+ready-llvm: $(OUT)/afl-showmap aliases
+	$(MAKE) -C src/instrumentation/llvm_mode PROFILE=$(PROFILE)
+$(OUT)/checks/ready-server: tests/instrumentation/ready-server.c $(OUT)/checks/ready-delay.o ready-llvm
+	AFL_CC=clang-18 AFL_PATH=$(abspath $(LIB)) AFL_QUIET=1 $(OUT)/afl-clang-fast -O2 -g $< $(OUT)/checks/ready-delay.o -Wl,--wrap=main -o $@
 .PHONY: all release debug clean distclean e2e test_build llvm libs qemu install FORCE $(TOOLS)
 all: $(BINS) aliases test_build
 
 .PHONY: test-fuzz
-test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc test-task-resources test-network-isolation test-bounds-metrics
+test-fuzz: $(OUT)/checks/test-fuzz-modules $(OUT)/checks/test-cvg-race $(OUT)/checks/test-cvg-finalize test-seed-sync test-master-seeds test-ipc test-task-resources test-network-isolation test-bounds-metrics test-target-ready
 	$(OUT)/checks/test-fuzz-modules $(OUT)/checks
 	$(OUT)/checks/test-cvg-race
 	$(OUT)/checks/test-cvg-finalize
+.PHONY: test-target-ready
+test-target-ready: $(OUT)/checks/test-target-ready
+	$<
+$(OUT)/checks/test-target-ready: tests/instrumentation/test-target-ready.c $(OBJ)/src/afl/fuzz/readiness.o
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ -Wl,--wrap=fopen
 .PHONY: test-bounds-metrics
 test-bounds-metrics: $(OUT)/checks/test-bounds-metrics $(OUT)/cmss $(OUT)/checks/shutdown-client
 	$< $(abspath $(OUT)) $(OUT)/checks

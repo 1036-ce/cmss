@@ -531,6 +531,9 @@ u8 run_target(char** argv, u32 timeout) {
 
   /* Report outcome to caller. */
 
+  /* A failed observer killed its own iteration for cleanup, not a target crash. */
+  if (net_failed == 2 && !stop_soon && !child_timed_out) return FAULT_ERROR;
+
   if (WIFSIGNALED(status) && !stop_soon) {
 
     kill_signal = WTERMSIG(status);
@@ -540,7 +543,7 @@ u8 run_target(char** argv, u32 timeout) {
     }
 
     if (kill_signal == SIGTERM) {
-      return FAULT_NONE;
+      return net_failed ? FAULT_ERROR : FAULT_NONE;
     }
 
     return FAULT_CRASH;

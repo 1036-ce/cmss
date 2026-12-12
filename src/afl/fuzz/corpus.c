@@ -974,7 +974,7 @@ void perform_dry_run(char** argv) {
       delete_kl_messages(kl_messages);
       FATAL("Unable to execute target application ('%s')", argv[0]);
     }
-    if (!dumb_mode && !count_bytes(trace_bits)) {
+    if (fault == FAULT_NONE && !dumb_mode && !count_bytes(trace_bits)) {
       delete_kl_messages(kl_messages);
       FATAL("No instrumentation detected");
     }

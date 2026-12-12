@@ -4,10 +4,12 @@
 import argparse
 from concurrent.futures import as_completed, ThreadPoolExecutor, wait
 import math
+from pathlib import Path
 import sys
 import json
 import threading
 
+from bench.common import union_ipsm
 from bench.common.config import ConfigError, SUPPORTED_TARGETS, image_name, load
 from bench.common.images import Blocked, rebuild
 from bench.common.execution import new_output, run
@@ -99,8 +101,12 @@ def main(argv=None):
     bench.add_argument("--tag", default="latest")
     bench.add_argument("--instances", type=int)
     bench.add_argument("--output")
+    union = tasks.add_parser("union-ipsm", help="Export a recorded CMSS state graph or merge legacy instance graphs offline")
+    union.add_argument("directory", type=Path, help="Run directory containing runtime/")
     args = parser.parse_args(argv)
     try:
+        if args.task == "union-ipsm":
+            return union_ipsm.run(args.directory)
         if args.task == "rebuild" and args.jobs is not None:
             if args.target != "all" or args.jobs <= 0:
                 raise ConfigError("--jobs must be positive and is only supported for rebuild all")

@@ -62,6 +62,12 @@ bench 使用已有镜像，不自动重建。新增运行器后需先 rebuild；
 
 等待参数对齐原版 ProFuzzBench：大多数目标服务器限时 3 秒，DAAP 为 10 秒并从服务器启动起等待 1 秒再回放；Exim 不设整条回放时限，配置 `per_sample_timeout_seconds=0` 表示禁用此时限。`replay_args` 的两个等待参数按实现分别为 poll 毫秒数、socket 超时微秒数：一般为 `1/1000`，SSH 为 `10/1000`，DTLS 为 `30/1000`，TLS、SMTP 为 `100/1000`，DAAP 为 `100/10000`。报告分别统计失败数、超时数，以及没有新增 gcov 数据的超时样本数。
 
+## 离线导出状态图
+
+在宿主机执行 `python3 cmss_bench.py union-ipsm DIRECTORY`，将已有实验的状态图写入 `DIRECTORY/union_ipsm.dot`，无需 Docker。优先读取 `runtime/master/ipsm.dot` 并保留原有颜色。主图损坏时保留旧输出。
+
+仅当主图缺失时，合并历史 `runtime/fuzzerN/ipsm.dot`。实例数依次取自 `request.json`、`result.json` 或目录编号。相同节点或有向边的颜色冲突时保留蓝色。完整成功返回 0，部分或全部图无效返回 1（仅有有效图时更新输出），元数据或写入错误返回 2。
+
 ## 成功验收标准
 
 先执行只读预检，再逐目标 rebuild 和至少 60 秒 bench；默认 3 个实例。框架检查和独立本地 E2E 命令为：

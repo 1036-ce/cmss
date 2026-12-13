@@ -824,3 +824,67 @@ class DockerOwnershipTests(unittest.TestCase):
             self.assertFalse(any(argv[1] in {"stop", "rm"} for argv in calls))
 
 
+class StateAdmissionTests(unittest.TestCase):
+    class StateBackend(FakeBackend):
+        def measure(self, context, item, role, analysis, fingerprint):
+            values = self.feedback[item["sha256"]]
+            raw_entry = values.pop(0) if len(values) > 1 or isinstance(values[0], BaseException) else values[0]
+            if isinstance(raw_entry, BaseException):
+                raise raw_entry
+            if isinstance(raw_entry, dict):
+                return raw_entry
+            trace, codes = raw_entry
+            self.calls.append((item["sha256"], role))
+            self.budgets.append(context["timeout"])
+            directory = analysis / "evidence" / item["id"] / role
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "bitmap.bin.gz"
+            path.write_bytes(gzip.compress(trace, mtime=0))
+            return {"kind": "normal", "feedback_valid": True, "cleanup_complete": True, "complete": True,
+                    "response_codes": list(codes),
+                    "bitmap": {"path": str(path.relative_to(analysis)), "sha256": select.sha(trace), "size": len(trace)}}
+
+    def test_state_suffix_preserves_global_queue_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary), [("init", True, 0, 0), ("cov_later", False, 3, 1)])
+            f.add("id:000001,src:sid2,state", [b"state_early"])
+            state_hash = select.sha((f.directory / "id:000001,src:sid2,state").read_bytes())
+            seeds = select.scan_seeds(select.load_context(f.root))
+            self.assertEqual([s["id"] for s in seeds], [f.hashes["init"], state_hash, f.hashes["cov_later"]])
+            self.assertFalse(any(s["order_degraded"] for s in seeds))
+            self.assertTrue(seeds[1]["state_only"])
+            self.assertFalse(seeds[2]["state_only"])
+
+    def test_new_state_and_transition_select_without_new_coverage_and_resume_matches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            f = Fixture(Path(temporary), [("init", True, 0, 0), ("s_new", False, 1, 1),
+                                          ("s_dup", False, 2, 1), ("s_edge", False, 3, 2)])
+            same_cov = bitmap((1, 1))
+            feedback = {
+                f.hashes["init"]: [(same_cov, [0, 200])],
+                f.hashes["s_new"]: [(same_cov, [0, 200, 404])],
+                f.hashes["s_dup"]: [(same_cov, [0, 200, 404])],
+                f.hashes["s_edge"]: [(same_cov, [0, 404, 200])],
+            }
+            # Interrupt before last seed, then resume to verify seen_states/seen_edges replay.
+            partial_feedback = copy.deepcopy(feedback)
+            partial_feedback[f.hashes["s_edge"]] = [KeyboardInterrupt()]
+            self.assertEqual(f.run(self.StateBackend(partial_feedback)), 130)
+            self.assertEqual(f.run(self.StateBackend(feedback), resume=True), 0)
+            report = f.report()
+            self.assertEqual(report["selected"], 2)
+            self.assertEqual(report["state_only_selected"], 2)
+            self.assertEqual(report["selection_reasons"], {"state": 2})
+            self.assertEqual(report["output_total"], 3)
+            self.assertEqual(report["observed_states"], 3)
+            self.assertEqual(report["observed_transitions"], 4)
+            by_id = {row["id"]: row for row in report["seeds"]}
+            self.assertTrue(by_id[f.hashes["s_new"]]["output_included"])
+            self.assertTrue(by_id[f.hashes["s_new"]]["primary"]["state_only"])
+            self.assertFalse(by_id[f.hashes["s_dup"]]["output_included"])
+            self.assertEqual(by_id[f.hashes["s_dup"]]["primary"]["decision"], "no_new_feedback")
+            self.assertTrue(by_id[f.hashes["s_edge"]]["output_included"])
+            self.assertEqual(by_id[f.hashes["s_edge"]]["primary"]["new_transitions"], [[0, 404], [404, 200]])
+
+
+

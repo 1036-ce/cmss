@@ -24,7 +24,7 @@ from .seed_feedback import Calibration, has_new_bits, semantics_sha256, timeout_
 from .state import write_json
 
 
-RULE_VERSION = "cmss-aflnet-1"
+RULE_VERSION = "cmss-aflnet-2"
 MAX_SEED_BYTES = 16 * 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{64}")
 MODULES = Path(__file__).resolve().parent
@@ -154,15 +154,17 @@ def scan_seeds(context):
         if not raw or len(raw) > MAX_SEED_BYTES or b"".join(messages(data)) != raw:
             raise SelectionBlocked(f"Raw and replayable seed disagree: {path.name}")
         key = sha(data)
-        match = re.fullmatch(r"id:([0-9]+),(orig|src):sid([0-9]+)", path.name)
+        match = re.fullmatch(r"id:([0-9]+),(orig|src):sid([0-9]+)(,state)?", path.name)
         ordering = [int(match[1]), int(match[3])] if match else None
         initial = bool(match and match[2] == "orig")
+        state_only = bool(match and match[4])
         item = grouped.setdefault(key, {"id": key, "sha256": key,
-            "paths": [], "bytes": len(data), "initial": False, "sources": [],
+            "paths": [], "bytes": len(data), "initial": False, "state_only": False, "sources": [],
             "order_key": ordering, "order_degraded": ordering is None, "registered": True, "error": None})
         item["paths"].append(path.name)
         item["initial"] |= initial
-        item["sources"].append({"path": "master/queue/" + path.name, "initial": initial})
+        item["state_only"] |= state_only
+        item["sources"].append({"path": "master/queue/" + path.name, "initial": initial, "state_only": state_only})
         if ordering is not None and (item["order_key"] is None or ordering < item["order_key"]):
             item["order_key"], item["order_degraded"] = ordering, False
     return sorted(grouped.values(), key=lambda s: (not s["initial"], s["order_key"] is None,
@@ -208,6 +210,18 @@ def usable(measurement):
 def include_in_output(item, primary):
     return (primary is not None and primary["decision"] == "selected") or (
         item["initial"] and item["sha256"] is not None and not item["error"])
+
+
+def observe_states(measurement, seen_states, seen_edges):
+    codes = measurement.get("response_codes")
+    if not isinstance(codes, list) or len(codes) <= 1:
+        return [], []
+    new_states = [state for state in dict.fromkeys(codes) if state not in seen_states]
+    edges = list(dict.fromkeys(zip(codes, codes[1:])))
+    new_edges = [[src, dst] for src, dst in edges if (src, dst) not in seen_edges]
+    seen_states.update(codes)
+    seen_edges.update(edges)
+    return new_states, new_edges
 
 
 class DockerBackend:
@@ -404,6 +418,8 @@ class Selection:
         self.size = context["capabilities"]["map_size"]
         self.virgin = bytearray(b"\xff" * self.size)
         self.var_bytes = bytearray(self.size)
+        self.seen_states = set()
+        self.seen_edges = set()
         environment = {**context["capabilities"].get("afl_environment", {}), **context["config"]["bench"]["env"]}
         self.fast_cal = "AFL_FAST_CAL" in environment
         self.skip_crashes = "AFL_SKIP_CRASHES" in environment
@@ -434,28 +450,35 @@ class Selection:
             raise ValueError("Invalid usable measurement")
         return trace
 
-    def begin_row(self, item, measurement, virgin):
+    def begin_row(self, item, measurement, virgin, seen_states, seen_edges):
         primary, engine = None, None
         if item["initial"]:
             engine = Calibration(True, fast=self.fast_cal)
         else:
             trace = self.validate_measurement(measurement, item, "primary")
             result, changes = has_new_bits(trace, virgin) if usable(measurement) else (None, [])
-            decision = "selected" if result else "no_new_feedback" if result == 0 else "unmeasurable"
-            primary = {"measurement": measurement, "hnb": result, "new_feedback": changes, "decision": decision}
-            if result:
-                engine = Calibration(False, trace, result, self.fast_cal)
+            new_states, new_edges = observe_states(measurement, seen_states, seen_edges) if usable(measurement) else ([], [])
+            state_gain = bool(new_states or new_edges)
+            selected = bool(result) or state_gain
+            decision = "selected" if selected else "no_new_feedback" if result == 0 else "unmeasurable"
+            primary = {"measurement": measurement, "hnb": result, "new_feedback": changes,
+                       "new_states": new_states, "new_transitions": new_edges,
+                       "state_only": (not result) and state_gain, "decision": decision}
+            if selected:
+                engine = Calibration(False, trace, result or 0, self.fast_cal)
         row = {"id": item["id"], "primary": primary,
                "calibration": {"observations": [], **engine.summary()} if engine else None,
                "output_included": include_in_output(item, primary), "complete": engine is None}
         return row, engine
 
-    def advance_row(self, item, row, engine, measurement, virgin, var_bytes):
+    def advance_row(self, item, row, engine, measurement, virgin, var_bytes, seen_states, seen_edges):
         number = len(row["calibration"]["observations"]) + 1
         trace = self.validate_measurement(measurement, item, f"calibration-{number}")
         kind = measurement["kind"] if usable(measurement) else (
             measurement["kind"] if measurement["kind"] != "normal" else "invalid_feedback")
         event = engine.observe(trace, kind, virgin, var_bytes)
+        if usable(measurement):
+            observe_states(measurement, seen_states, seen_edges)
         observations = [*row["calibration"]["observations"], {"measurement": measurement, **event}]
         row["calibration"] = {"observations": observations, **engine.summary()}
         row["complete"] = engine.done
@@ -481,23 +504,26 @@ class Selection:
                 rows = state["rows"]
                 if not isinstance(rows, list) or len(rows) > len(self.seeds):
                     raise ValueError("Invalid checkpoint rows")
-                virgin, variable, engine = bytearray(self.virgin), bytearray(self.var_bytes), None
+                virgin, variable, seen_states, seen_edges, engine = (
+                    bytearray(self.virgin), bytearray(self.var_bytes), set(), set(), None)
                 for index, row in enumerate(rows):
                     item = self.seeds[index]
                     if row["id"] != item["id"] or (index < len(rows) - 1 and not row["complete"]):
                         raise ValueError("Checkpoint order mismatch")
                     primary = row["primary"]["measurement"] if row["primary"] else None
-                    expected, engine = self.begin_row(item, primary, virgin)
+                    expected, engine = self.begin_row(item, primary, virgin, seen_states, seen_edges)
                     if row["calibration"] is not None:
                         for observation in row["calibration"]["observations"]:
                             if engine is None:
                                 raise ValueError("Rejected candidate must not be calibrated")
-                            self.advance_row(item, expected, engine, observation["measurement"], virgin, variable)
+                            self.advance_row(item, expected, engine, observation["measurement"],
+                                             virgin, variable, seen_states, seen_edges)
                     if row != expected:
                         raise ValueError("Checkpoint decision/calibration does not match its evidence")
                     if item["initial"] and self.initial_action(row) == "fatal" and index != len(rows) - 1:
                         raise ValueError("Checkpoint continued after fatal dry run")
-                self.virgin, self.var_bytes, self.state, self.active_calibration = virgin, variable, state, engine
+                self.virgin, self.var_bytes, self.seen_states, self.seen_edges, self.state, self.active_calibration = (
+                    virgin, variable, seen_states, seen_edges, state, engine)
                 if self.output.is_symlink():
                     raise ValueError("Selected output must not be a symlink")
                 self.output.mkdir(exist_ok=True)
@@ -605,7 +631,8 @@ class Selection:
             self.initial_action(r) == "accept" for r in baseline)
         primary_failures = sum(not usable(p["measurement"]) for p in primaries)
         calibration_failures = sum(c["complete"] and c["fault"] not in {"normal", "no_new_bits"} for c in calibrations)
-        report = {"rule_version": RULE_VERSION, "criterion": "AFLNet normal queue admission and calibrate_case",
+        report = {"rule_version": RULE_VERSION,
+            "criterion": "AFLNet normal queue admission (coverage or new state/transition) and calibrate_case",
             "fingerprint": self.fingerprint, "status": self.state["status"], "reason": self.state.get("reason"),
             "run": str(self.context["run"]), "target": self.context["target"], "image_id": self.context["image_id"],
             "original_image_id": self.context["original_image_id"], "image_source": self.context["image_source"],
@@ -633,10 +660,14 @@ class Selection:
             "variable_positions": sum(bool(v) for v in self.var_bytes),
             "baseline_complete": complete_baseline, "initial_seeds": initial_count,
             "initial_actions": [self.initial_action(r) for r in baseline],
-            "selection_reasons": dict(Counter(str(p["hnb"]) for p in primaries if p["decision"] == "selected")),
+            "selection_reasons": dict(Counter("state" if p.get("state_only") else str(p["hnb"])
+                                              for p in primaries if p["decision"] == "selected")),
+            "state_only_selected": sum(bool(p.get("state_only")) for p in primaries if p["decision"] == "selected"),
             "order_degraded": sum(s["order_degraded"] for s in self.seeds),
             "observed_positions": sum(v != 255 for v in self.virgin),
             "observed_count_classes": sum(8 - v.bit_count() for v in self.virgin),
+            "observed_states": len(self.seen_states),
+            "observed_transitions": len(self.seen_edges),
             "virgin_sha256": sha(self.virgin), "var_bytes_sha256": sha(self.var_bytes),
             "seeds": [{**self.seeds[index], **row} for index, row in enumerate(rows)]}
         report["complete"] = report["completed"] == report["total"]
@@ -675,24 +706,29 @@ class Selection:
                     input_error = str(error)
                 if index == len(rows):
                     measurement = None if item["initial"] else self.measure(item, "primary", input_error)
-                    virgin = bytearray(self.virgin)
-                    row, engine = self.begin_row(item, measurement, virgin)
+                    virgin, seen_states, seen_edges = (
+                        bytearray(self.virgin), set(self.seen_states), set(self.seen_edges))
+                    row, engine = self.begin_row(item, measurement, virgin, seen_states, seen_edges)
                     if row["output_included"]:
                         if snapshot is None:
                             raise ValueError("Output seed bytes are unavailable")
                         self.copy_selected(item, snapshot)
                     updated = {**self.state, "rows": [*rows, row]}
-                    self.state, self.virgin, self.active_calibration = updated, virgin, engine
+                    self.state, self.virgin, self.seen_states, self.seen_edges, self.active_calibration = (
+                        updated, virgin, seen_states, seen_edges, engine)
                     self.save()
                 while not self.state["rows"][index]["complete"]:
                     engine = copy.deepcopy(self.active_calibration)
                     row = copy.deepcopy(self.state["rows"][index])
                     role = f"calibration-{len(row['calibration']['observations']) + 1}"
                     value = self.measure(item, role, input_error)
-                    virgin, variable = bytearray(self.virgin), bytearray(self.var_bytes)
-                    self.advance_row(item, row, engine, value, virgin, variable)
+                    virgin, variable, seen_states, seen_edges = (
+                        bytearray(self.virgin), bytearray(self.var_bytes),
+                        set(self.seen_states), set(self.seen_edges))
+                    self.advance_row(item, row, engine, value, virgin, variable, seen_states, seen_edges)
                     updated = {**self.state, "rows": [*self.state["rows"][:index], row]}
-                    self.state, self.virgin, self.var_bytes, self.active_calibration = updated, virgin, variable, engine
+                    self.state, self.virgin, self.var_bytes, self.seen_states, self.seen_edges, self.active_calibration = (
+                        updated, virgin, variable, seen_states, seen_edges, engine)
                     self.save()
                 if snapshot is not None:
                     snapshot.unlink(missing_ok=True)

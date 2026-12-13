@@ -22,6 +22,7 @@ struct queue_entry {
   u32 len;   /* Input length                     */
 
   u8 cal_failed,    /* Calibration failed?              */
+      partial_cal,  /* Accepted via partial calibration */
       trim_done,    /* Trimmed?                         */
       was_fuzzed,   /* Had any fuzzing done yet?        */
       passed_det,   /* Deterministic stages passed?     */

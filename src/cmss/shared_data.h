@@ -13,7 +13,7 @@
 #include "seed_payload.h"
 
 #define CMSS_SHARED_MAGIC UINT64_C(0x434d53535441534b)
-#define CMSS_SHARED_VERSION 5u
+#define CMSS_SHARED_VERSION 6u
 typedef struct {
   uint64_t magic, total_size;
   uint32_t version, header_size, ready, instance_count;
@@ -56,6 +56,12 @@ typedef struct {
   uint64_t e2e_max_ms;
 } cmss_instance_metrics_t;
 
+typedef struct {
+  uint8_t bits[CMSS_STATE_MAP_BYTES];
+  uint32_t max_state_seeds;
+  uint32_t state_only_count;
+} cmss_state_map_t;
+
 typedef struct shared_data_t {
   shared_header_t header;
   int sid;
@@ -69,6 +75,7 @@ typedef struct shared_data_t {
   ring_buffer_t ring_bufs[MAX_PROCESS_CNT];
   msg_queue_t msg_que;
   cvg_map_t cvg_map;
+  cmss_state_map_t state_map;
   pid_t coverage_finalized[MAX_PROCESS_CNT];
 } shared_data_t;
 
@@ -79,6 +86,10 @@ uint8_t *shared_data_uplink_slot(shared_data_t *shada, int sid, size_t *cap_out)
 uint8_t *shared_data_downlink_slot(shared_data_t *shada, int sid, size_t *cap_out);
 uint32_t shared_data_bootstrap_state(const shared_data_t *shada);
 void shared_data_set_bootstrap_state(shared_data_t *shada, uint32_t state);
+bool cmss_state_map_has_new(const shared_data_t *shada, const uint32_t *seq, uint32_t count);
+bool cmss_state_map_claim(shared_data_t *shada, const uint32_t *seq, uint32_t count);
+void cmss_state_map_mark(shared_data_t *shada, const uint32_t *seq, uint32_t count);
+bool cmss_state_map_budget_available(const shared_data_t *shada);
 
 void shared_data_dtor(const int slave_cnt, shared_data_t* shada);
 

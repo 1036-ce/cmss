@@ -910,6 +910,128 @@ static void donor_bundle() {
   CHECK(!munmap(s, total));
   puts("PASS: ephemeral donor bundle empty/region/splice sampling, client deserialization, and OOB rejection");
 }
+static void state_seeds() {
+  size_t total = shared_data_total_size(2);
+  auto *s = (shared_data_t *)mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(s != MAP_FAILED);
+  shared_data_init_sized(2, s, total);
+  setenv(CMSS_MAX_STATE_SEEDS_ENV, "2", 1);
+  master_session master(s);
+  unsetenv(CMSS_MAX_STATE_SEEDS_ENV);
+  CHECK(master.max_state_seeds == 2);
+  CHECK(__atomic_load_n(&s->state_map.max_state_seeds, __ATOMIC_ACQUIRE) == 2);
+  configure(master);
+  auto c0 = local(s, 0), c1 = local(s, 1);
+
+  auto submit_seed = [&](cmss_client_t &cli, bool boot, const std::string &raw,
+                         const std::vector<uint32_t> &sts, uint32_t flags) {
+    cmss_wire_region_t reg = {0, (int32_t)raw.size() - 1, 0, (uint32_t)sts.size()};
+    cmss_seed_payload_hdr_t hdr{};
+    hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
+    hdr.flags = flags;
+    hdr.seed_len = (uint32_t)raw.size();
+    hdr.region_count = 1;
+    hdr.total_state_entries = (uint32_t)sts.size();
+    hdr.unique_state_count = (uint32_t)sts.size();
+    hdr.bitmap_size = 20;
+    hdr.exec_cksum = 0x5555u;
+    hdr.depth = 1;
+    hdr.exec_us = 100;
+    hdr.trace_mini[0] = 1;
+    if (boot) CHECK(cmss_client_send_bootstrap_seed(&cli, &hdr, (const uint8_t *)raw.data(), &reg, sts.data()) == IPC_OK);
+    else CHECK(cmss_client_submit_seed(&cli, &hdr, (const uint8_t *)raw.data(), &reg, sts.data()) == IPC_OK);
+    CHECK(master.service() == IPC_OK);
+    mss_message_t unused{};
+    CHECK(cmss_client_try_fetch(&cli, &unused) == IPC_EMPTY && cli.pending.bytes == 0);
+  };
+
+  /* Bootstrap initial seed with {0, 200}. */
+  submit_seed(c0, true, "INIT_SEED", {0, 200}, CMSS_SEED_FLAG_INITIAL);
+  CHECK(cmss_client_send_bootstrap_done(&c0, 1, 1, 2) == IPC_OK);
+  CHECK(master.service() == IPC_OK);
+  mss_message_t unused{};
+  CHECK(cmss_client_try_fetch(&c0, &unused) == IPC_EMPTY && c0.pending.bytes == 0);
+
+  /* 1) STATE_ONLY seed with new state/edge {0, 200, 404} is archived with explicit ',state' suffix. */
+  submit_seed(c1, false, "STATE_SEED_1", {0, 200, 404},
+              CMSS_SEED_FLAG_NEW_STATE | CMSS_SEED_FLAG_STATE_ONLY);
+  CHECK(master.global_pool.size() == 2);
+  CHECK(master.seeds_state_archived == 1);
+  CHECK(__atomic_load_n(&s->state_map.state_only_count, __ATOMIC_ACQUIRE) == 1);
+  CHECK(std::filesystem::exists("master/queue/id:000001,src:sid1,state"));
+  CHECK(std::filesystem::exists("master/replayable-queue/id:000001,src:sid1,state"));
+  CHECK(master.global_ipsm_edges.count({200, 404}) == 1);
+
+  /* 2) STATE_ONLY seed with different bytes but NO new state/edge is filtered by master. */
+  submit_seed(c1, false, "STATE_SEED_DUP_EDGE", {0, 200, 404},
+              CMSS_SEED_FLAG_NEW_STATE | CMSS_SEED_FLAG_STATE_ONLY);
+  CHECK(master.global_pool.size() == 2);
+  CHECK(master.seeds_state_archived == 1);
+  CHECK(master.seeds_state_deduped == 1);
+  CHECK(!std::filesystem::exists("master/queue/id:000002,src:sid1,state"));
+
+  /* 3) STATE_ONLY seed with new transition order {0, 404, 200} is accepted. */
+  submit_seed(c1, false, "STATE_SEED_NEW_EDGE", {0, 404, 200},
+              CMSS_SEED_FLAG_NEW_STATE | CMSS_SEED_FLAG_STATE_ONLY);
+  CHECK(master.global_pool.size() == 3);
+  CHECK(master.seeds_state_archived == 2);
+  CHECK(std::filesystem::exists("master/queue/id:000002,src:sid1,state"));
+  CHECK(master.global_ipsm_edges.count({404, 200}) == 1);
+
+  /* 4) 3rd STATE_ONLY seed with brand new state {0, 500} is capped at CMSS_MAX_STATE_SEEDS=2. */
+  submit_seed(c1, false, "STATE_SEED_CAPPED", {0, 500},
+              CMSS_SEED_FLAG_NEW_STATE | CMSS_SEED_FLAG_STATE_ONLY);
+  CHECK(master.global_pool.size() == 3);
+  CHECK(master.seeds_state_archived == 2);
+  CHECK(master.seeds_state_capped == 1);
+  CHECK(!std::filesystem::exists("master/queue/id:000003,src:sid1,state"));
+
+  /* 5) Coverage seed with PARTIAL_CAL is still accepted even when state-only cap is full. */
+  submit_seed(c1, false, "COV_PARTIAL_CAL", {0, 500},
+              CMSS_SEED_FLAG_NEW_COV | CMSS_SEED_FLAG_PARTIAL_CAL);
+  CHECK(master.global_pool.size() == 4);
+  CHECK(master.seeds_partial_cal == 1);
+  CHECK(std::filesystem::exists("master/queue/id:000003,src:sid1"));
+
+  /* 6) CMSS_MAX_STATE_SEEDS=0 disables state-only budget and caps STATE_ONLY submit with SUBMIT_ACK. */
+  setenv(CMSS_MAX_STATE_SEEDS_ENV, "0", 1);
+  master_session disabled_master(s);
+  unsetenv(CMSS_MAX_STATE_SEEDS_ENV);
+  disabled_master.configured[1] = true;
+  disabled_master.submit_accepted[1] = c1.next_submit_request;
+  CHECK(disabled_master.max_state_seeds == 0);
+  CHECK(__atomic_load_n(&s->state_map.max_state_seeds, __ATOMIC_ACQUIRE) == 0);
+  CHECK(!cmss_state_map_budget_available(s));
+  {
+    const std::string raw = "DISABLED_STATE_SEED";
+    const uint32_t sts[2] = {0, 600};
+    cmss_wire_region_t reg = {0, (int32_t)raw.size() - 1, 0, 2};
+    cmss_seed_payload_hdr_t hdr{};
+    hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
+    hdr.flags = CMSS_SEED_FLAG_NEW_STATE | CMSS_SEED_FLAG_STATE_ONLY;
+    hdr.seed_len = (uint32_t)raw.size();
+    hdr.region_count = 1;
+    hdr.total_state_entries = 2;
+    hdr.unique_state_count = 2;
+    hdr.bitmap_size = 10;
+    hdr.exec_cksum = 0x600u;
+    hdr.depth = 1;
+    hdr.exec_us = 100;
+    hdr.trace_mini[0] = 1;
+    CHECK(cmss_client_submit_seed(&c1, &hdr, (const uint8_t *)raw.data(), &reg, sts) == IPC_OK);
+    CHECK(disabled_master.service() == IPC_OK);
+    mss_message_t ack_unused{};
+    CHECK(cmss_client_try_fetch(&c1, &ack_unused) == IPC_EMPTY && c1.pending.bytes == 0);
+    CHECK(disabled_master.global_pool.empty());
+    CHECK(disabled_master.seeds_state_capped == 1);
+  }
+
+  ipc_pending_clear(&c0.pending);
+  ipc_pending_clear(&c1.pending);
+  shared_data_dtor(2, s);
+  CHECK(!munmap(s, total));
+  puts("PASS: master validates STATE_ONLY seeds against exact IPSM, tags ',state', and filters duplicate edges");
+}
 int main(int argc,char **argv) {
   CHECK(argc==3);alarm(15);std::string path=std::string(argv[2])+"/ipc-session-XXXXXX";
   CHECK(mkdtemp(path.data()));CHECK(!chdir(path.c_str()));CHECK(!mkdir("master",0700));
@@ -924,6 +1046,7 @@ int main(int argc,char **argv) {
   else if(!strcmp(argv[1],"centralized-loop"))centralized_loop();
   else if(!strcmp(argv[1],"favor-scheduler"))favor_scheduler();
   else if(!strcmp(argv[1],"donor-bundle"))donor_bundle();
+  else if(!strcmp(argv[1],"state-seeds"))state_seeds();
   else { CHECK(!strcmp(argv[1],"limits"));limits(s); }
   shared_data_dtor(3,s);CHECK(!munmap(s,sizeof(*s)));return 0;
 }

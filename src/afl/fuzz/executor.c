@@ -345,6 +345,7 @@ u8 run_target(char** argv, u32 timeout) {
   u32 tb4;
 
   child_timed_out = 0;
+  last_exec_has_new_state = 0;
 
   /* After this memset, trace_bits[] are effectively volatile, so we
      must prevent any earlier operations from venturing into that
@@ -586,9 +587,15 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
 
   static u8 first_trace[MAP_SIZE];
   static u8 cal_trace[MAP_SIZE];
+  static u8 snap_trace[MAP_SIZE];
 
   u8  fault = 0, new_bits = 0, var_detected = 0,
-      first_run = (q->exec_cksum == 0);
+      first_run = (q->exec_cksum == 0), partial_cal = 0;
+  u32 completed_runs = 0;
+  char *snap_resp_buf = NULL;
+  int snap_resp_size = 0;
+  u32 *snap_resp_bytes = NULL;
+  u32 snap_messages_sent = 0;
 
   u64 start_us, stop_us;
 
@@ -642,13 +649,38 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
     /* stop_soon is set by the handler for Ctrl+C. When it's pressed,
        we want to bail out quickly. */
 
-    if (stop_soon || fault != crash_mode) {
+    if (stop_soon) {
+      goto abort_calibration;
+    }
+
+    if (fault != crash_mode) {
+      if (!from_queue && fault == FAULT_TMOUT && completed_runs >= 1) {
+        partial_cal = 1;
+        var_detected = 1;
+        fault = crash_mode;
+        break;
+      }
       goto abort_calibration;
     }
 
     if (!dumb_mode && !stage_cur && !count_bytes(trace_bits)) {
       fault = FAULT_NOINST;
       goto abort_calibration;
+    }
+
+    completed_runs++;
+    if (completed_runs == 1 && !from_queue) {
+      memcpy(snap_trace, trace_bits, MAP_SIZE);
+      snap_messages_sent = messages_sent;
+      if (response_buf && response_buf_size) {
+        snap_resp_buf = (char *)ck_alloc_nozero((u32)response_buf_size + 1u);
+        memcpy(snap_resp_buf, response_buf, (size_t)response_buf_size);
+        snap_resp_buf[response_buf_size] = '\0';
+        snap_resp_size = response_buf_size;
+      }
+      if (response_bytes && messages_sent) {
+        snap_resp_bytes = ck_memdup(response_bytes, messages_sent * sizeof(u32));
+      }
     }
 
     for (u32 i = 0; i < MAP_SIZE; i++) {
@@ -689,16 +721,32 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
 
   stop_us = get_cur_time_us();
 
+  u32 cal_runs = completed_runs ? completed_runs : 1;
   total_cal_us     += stop_us - start_us;
-  total_cal_cycles += stage_max;
+  total_cal_cycles += cal_runs;
+
+  /* Restore clean execution response/trace snapshot when partial calibration
+     stopped early due to a transient timeout on a later round. */
+  if (partial_cal) {
+    memcpy(trace_bits, snap_trace, MAP_SIZE);
+    messages_sent = snap_messages_sent;
+    if (response_buf) ck_free(response_buf);
+    response_buf = snap_resp_buf;
+    response_buf_size = snap_resp_size;
+    snap_resp_buf = NULL;
+    if (response_bytes) ck_free(response_bytes);
+    response_bytes = snap_resp_bytes;
+    snap_resp_bytes = NULL;
+  }
 
   /* OK, let's collect some stats about the performance of this test case.
      This is used for fuzzing air time calculations in calculate_score(). */
 
-  q->exec_us     = (stop_us - start_us) / stage_max;
-  q->bitmap_size = count_bytes(trace_bits);
+  q->exec_us     = (stop_us - start_us) / cal_runs;
+  q->bitmap_size = count_bytes(partial_cal ? cal_trace : trace_bits);
   q->handicap    = handicap;
   q->cal_failed  = 0;
+  q->partial_cal = partial_cal;
 
   total_bitmap_size += q->bitmap_size;
   total_bitmap_entries++;
@@ -720,6 +768,9 @@ u8 calibrate_case(char** argv, struct queue_entry* q, u8* use_mem,
   }
 
 abort_calibration:
+
+  if (snap_resp_buf) ck_free(snap_resp_buf);
+  if (snap_resp_bytes) ck_free(snap_resp_bytes);
 
   if (new_bits == 2 && !q->has_new_cov) {
     q->has_new_cov = 1;

@@ -25,19 +25,26 @@ int cmss_configured_log_level() {
   return LOG_INFO;
 }
 
-uint64_t cmss_summary_interval_ms() {
-  const char *env = getenv(CMSS_SUMMARY_INTERVAL_ENV);
-  if (!env || env[0] < '0' || env[0] > '9') return CMSS_DEFAULT_SUMMARY_INTERVAL_MS;
+static uint64_t parse_env_u64(const char *name, uint64_t min_val, uint64_t max_val, uint64_t def_val) {
+  const char *env = getenv(name);
+  if (!env || env[0] < '0' || env[0] > '9') return def_val;
   for (const char *p = env; *p; ++p) {
-    if (*p < '0' || *p > '9') return CMSS_DEFAULT_SUMMARY_INTERVAL_MS;
+    if (*p < '0' || *p > '9') return def_val;
   }
   errno = 0;
   char *end = nullptr;
   unsigned long long v = strtoull(env, &end, 10);
-  if (errno || !end || *end != '\0' || v < 100ULL || v > 3600000ULL) {
-    return CMSS_DEFAULT_SUMMARY_INTERVAL_MS;
-  }
+  if (errno || !end || *end != '\0' || v < min_val || v > max_val) return def_val;
   return static_cast<uint64_t>(v);
+}
+
+uint64_t cmss_summary_interval_ms() {
+  return parse_env_u64(CMSS_SUMMARY_INTERVAL_ENV, 100ULL, 3600000ULL, CMSS_DEFAULT_SUMMARY_INTERVAL_MS);
+}
+
+static uint32_t cmss_configured_max_state_seeds() {
+  return static_cast<uint32_t>(parse_env_u64(CMSS_MAX_STATE_SEEDS_ENV, 0ULL, 1000000ULL,
+                                             CMSS_DEFAULT_MAX_STATE_SEEDS));
 }
 
 bool parse_instance_count(const char *arg, int *out) {
@@ -843,35 +850,6 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
   entry.state_ids = std::move(state_ids);
   entry.trace_mini.assign(hdr.trace_mini, hdr.trace_mini + sizeof(hdr.trace_mini));
 
-  std::string qdir = std::string(MASTER_DIR_NAME) + "/queue";
-  std::string rqdir = std::string(MASTER_DIR_NAME) + "/replayable-queue";
-  if ((mkdir(qdir.c_str(), 0700) != 0 && errno != EEXIST) ||
-      (mkdir(rqdir.c_str(), 0700) != 0 && errno != EEXIST)) {
-    log_error("master: ensure queue dirs failed: %s", strerror(errno));
-    return IPC_ERROR;
-  }
-
-  char suffix[64];
-  snprintf(suffix, sizeof(suffix), "id:%06u,%s:sid%d", entry.id,
-           ack_cmd == BOOTSTRAP_ACK ? "orig" : "src", msg.from);
-  entry.queue_path = qdir + "/" + suffix;
-  entry.replayable_path = rqdir + "/" + suffix;
-
-  if (!write_all_exclusive(entry.queue_path, entry.bytes.data(), entry.bytes.size())) {
-    return IPC_ERROR;
-  }
-  std::string replay_buf;
-  replay_buf.reserve(entry.bytes.size() + entry.regions.size() * 4u);
-  for (const auto &r : entry.regions) {
-    uint32_t mlen = static_cast<uint32_t>(r.end_byte - r.start_byte + 1);
-    replay_buf.append(reinterpret_cast<const char *>(&mlen), sizeof(mlen));
-    replay_buf.append(reinterpret_cast<const char *>(entry.bytes.data() + r.start_byte), mlen);
-  }
-  if (!write_all_exclusive(entry.replayable_path, replay_buf.data(), replay_buf.size())) {
-    unlink(entry.queue_path.c_str());
-    return IPC_ERROR;
-  }
-
   size_t pool_idx = sess.global_pool.size();
   std::set<uint32_t> next_states = sess.global_states;
   std::set<std::pair<uint32_t, uint32_t>> next_edges = sess.global_ipsm_edges;
@@ -893,6 +871,53 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
       }
     }
   }
+
+  bool state_only = (entry.flags & CMSS_SEED_FLAG_STATE_ONLY) != 0;
+  if (state_only) {
+    if (!graph_changed) {
+      ++sess.seeds_state_deduped;
+      return acknowledge_cmd(sess.shared, msg.from, ack_cmd, msg.request_id, &sess.pending);
+    }
+    if (sess.seeds_state_archived >= sess.max_state_seeds) {
+      ++sess.seeds_state_capped;
+      if (sess.seeds_state_capped == 1) {
+        log_info("master: state-only seed cap reached (max=%u), skipping further state-only seeds",
+                 sess.max_state_seeds);
+      }
+      return acknowledge_cmd(sess.shared, msg.from, ack_cmd, msg.request_id, &sess.pending);
+    }
+  }
+
+  std::string qdir = std::string(MASTER_DIR_NAME) + "/queue";
+  std::string rqdir = std::string(MASTER_DIR_NAME) + "/replayable-queue";
+  if ((mkdir(qdir.c_str(), 0700) != 0 && errno != EEXIST) ||
+      (mkdir(rqdir.c_str(), 0700) != 0 && errno != EEXIST)) {
+    log_error("master: ensure queue dirs failed: %s", strerror(errno));
+    return IPC_ERROR;
+  }
+
+  char suffix[64];
+  snprintf(suffix, sizeof(suffix), "id:%06u,%s:sid%d%s", entry.id,
+           ack_cmd == BOOTSTRAP_ACK ? "orig" : "src", msg.from,
+           state_only ? ",state" : "");
+  entry.queue_path = qdir + "/" + suffix;
+  entry.replayable_path = rqdir + "/" + suffix;
+
+  if (!write_all_exclusive(entry.queue_path, entry.bytes.data(), entry.bytes.size())) {
+    return IPC_ERROR;
+  }
+  std::string replay_buf;
+  replay_buf.reserve(entry.bytes.size() + entry.regions.size() * 4u);
+  for (const auto &r : entry.regions) {
+    uint32_t mlen = static_cast<uint32_t>(r.end_byte - r.start_byte + 1);
+    replay_buf.append(reinterpret_cast<const char *>(&mlen), sizeof(mlen));
+    replay_buf.append(reinterpret_cast<const char *>(entry.bytes.data() + r.start_byte), mlen);
+  }
+  if (!write_all_exclusive(entry.replayable_path, replay_buf.data(), replay_buf.size())) {
+    unlink(entry.queue_path.c_str());
+    return IPC_ERROR;
+  }
+
   if (graph_changed && !write_ipsm_dot(next_states, next_edges)) {
     unlink(entry.queue_path.c_str());
     unlink(entry.replayable_path.c_str());
@@ -923,10 +948,20 @@ static ipc_status_t ingest_slot_seed(master_session &sess, const mss_message_t &
   sess.global_total_bitmap_size += entry.bitmap_size ? entry.bitmap_size : 1u;
   sess.global_total_bitmap_entries += 1u;
 
+  bool partial_cal = (entry.flags & CMSS_SEED_FLAG_PARTIAL_CAL) != 0;
+  std::string saved_path = entry.queue_path;
   sess.global_pool_hashes.insert(std::move(digest));
   sess.global_pool.push_back(std::move(entry));
   update_bitmap_score(sess, pool_idx);
   ++sess.seeds_archived;
+  if (partial_cal) ++sess.seeds_partial_cal;
+  if (state_only) {
+    ++sess.seeds_state_archived;
+    __atomic_fetch_add(&sess.shared->state_map.state_only_count, 1u, __ATOMIC_ACQ_REL);
+    log_info("master: archived state-only seed id=%zu from_sid=%d states=%zu edges=%zu path=%s",
+             pool_idx, msg.from, sess.global_states.size(), sess.global_ipsm_edges.size(),
+             saved_path.c_str());
+  }
   return acknowledge_cmd(sess.shared, msg.from, ack_cmd, msg.request_id, &sess.pending);
 }
 
@@ -1029,6 +1064,10 @@ master_session::master_session(shared_data_t *s) : shared(s) {
   seed_selection_algo = defaults.seed_selection_algo;
   skip_deterministic = defaults.skip_deterministic;
   region_level_mutation = defaults.region_level_mutation;
+  max_state_seeds = cmss_configured_max_state_seeds();
+  if (shared) {
+    __atomic_store_n(&shared->state_map.max_state_seeds, max_state_seeds, __ATOMIC_RELEASE);
+  }
 }
 master_session::~master_session() { ipc_pending_clear(&pending); }
 ipc_status_t master_session::start() {
@@ -1213,7 +1252,8 @@ void master_session::log_metrics_summary(const process_supervisor &processes, bo
            "seeds_archived=%llu deduped=%llu failed=%llu broadcasts=%llu get_seed_rx=%llu tasks_tx=%llu "
            "pool=%zu states=%zu uplink_hwm=%d downlink_hwm_max=%d uplink_slot_hwm=%u downlink_slot_hwm=%u "
            "pending_acks=%zu pending_retries=%llu pending_dropped=%llu master_proc_avg_ms=%llu master_proc_max_ms=%llu "
-           "uplink_wait_avg_ms=%llu uplink_wait_max_ms=%llu",
+           "uplink_wait_avg_ms=%llu uplink_wait_max_ms=%llu "
+           "state_seeds=%llu/%llu/%llu state_seeds_max=%u partial_cal=%llu",
            final ? 1 : 0, registered, shared->slave_count, active_children,
            (unsigned long long)uplink_received, (unsigned long long)seeds_received,
            (unsigned long long)seeds_archived, (unsigned long long)seeds_deduped,
@@ -1223,7 +1263,10 @@ void master_session::log_metrics_summary(const process_supervisor &processes, bo
            uplink_hwm, downlink_hwm_max, uplink_slot_hwm, downlink_slot_hwm, pending.pending_ack_count,
            (unsigned long long)pending.retries, (unsigned long long)pending.dropped_or_failed,
            (unsigned long long)mproc_avg, (unsigned long long)master_proc_max_ms,
-           (unsigned long long)uwait_avg, (unsigned long long)uplink_delay_max_ms);
+           (unsigned long long)uwait_avg, (unsigned long long)uplink_delay_max_ms,
+           (unsigned long long)seeds_state_archived, (unsigned long long)seeds_state_deduped,
+           (unsigned long long)seeds_state_capped, max_state_seeds,
+           (unsigned long long)seeds_partial_cal);
   for (int sid = 0; sid < shared->slave_count; ++sid) {
     const cmss_instance_metrics_t *m = &shared->metrics[sid];
     int alive = (sid < static_cast<int>(processes.children.size()) && !processes.children[sid].reaped) ? 1 : 0;

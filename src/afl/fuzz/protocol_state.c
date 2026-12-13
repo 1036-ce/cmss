@@ -181,6 +181,7 @@ u8* choose_source_region(u32 *out_len) {
 /* Local per-round accumulator for state_fuzzs piggybacking in centralized mode. */
 static cmss_state_fuzz_delta_t local_state_fuzzs[CMSS_MAX_PIGGYBACK_STATES];
 static u32 local_state_fuzzs_count = 0;
+u8 last_exec_has_new_state = 0;
 
 void cmss_reset_local_state_fuzzs(void) {
   local_state_fuzzs_count = 0;
@@ -215,9 +216,15 @@ static void record_local_state_fuzz(u32 state_id) {
 
 /* Update #fuzzs visiting a specific state */
 void update_fuzzs() {
+  last_exec_has_new_state = 0;
   if (!response_buf || !response_buf_size) return;
   unsigned int state_count = 0, i, discard;
   unsigned int *state_sequence = (*extract_response_codes)(response_buf, response_buf_size, &state_count);
+
+  if (active_task_mode && client.shada && client.shada->payload_slot_size > 0 &&
+      cmss_state_map_budget_available(client.shada)) {
+    last_exec_has_new_state = cmss_state_map_has_new(client.shada, state_sequence, state_count) ? 1 : 0;
+  }
 
   //A hash set is used so that the #paths is not updated more than once for one specific state
   khash_t(hs32) *khs_state_ids;

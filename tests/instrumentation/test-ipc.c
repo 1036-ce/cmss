@@ -93,4 +93,46 @@ static void validation(void) {
   memset(msg.data,'x',ARGS_BUF_SIZE);CHECK(message_validate(&msg,message_real_length(&msg),2)==IPC_INVALID);
   puts("PASS: command size, frame size, peer, request ID and string termination validation");
 }
-int main(void) { alarm(15); boundaries(); producers(); validation(); return 0; }
+static void state_map_api(void) {
+  shared_data_t *shada = mmap(NULL, sizeof(*shada), PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(shada != MAP_FAILED);
+  shared_data_init(2, shada);
+
+  /* Sentinel {0} / single-element sequences are ignored. */
+  const uint32_t sentinel[] = {0};
+  CHECK(!cmss_state_map_has_new(shada, sentinel, 1));
+  CHECK(!cmss_state_map_claim(shada, sentinel, 1));
+
+  /* New state and transition (0 -> 200 -> 404) detected and claimed once. */
+  const uint32_t seq_a[] = {0, 200, 404};
+  CHECK(cmss_state_map_has_new(shada, seq_a, 3));
+  CHECK(cmss_state_map_claim(shada, seq_a, 3));
+  CHECK(!cmss_state_map_has_new(shada, seq_a, 3));
+  CHECK(!cmss_state_map_claim(shada, seq_a, 3));
+
+  /* Same states in a new transition order (0 -> 404 -> 200) must still trigger. */
+  const uint32_t seq_b[] = {0, 404, 200};
+  CHECK(cmss_state_map_has_new(shada, seq_b, 3));
+  CHECK(cmss_state_map_claim(shada, seq_b, 3));
+  CHECK(!cmss_state_map_has_new(shada, seq_b, 3));
+
+  /* Mark pre-populates bits (bootstrap) without false positives afterward. */
+  const uint32_t seq_c[] = {0, 220, 331};
+  cmss_state_map_mark(shada, seq_c, 3);
+  CHECK(!cmss_state_map_has_new(shada, seq_c, 3));
+
+  /* Budget check respects max_state_seeds and state_only_count. */
+  __atomic_store_n(&shada->state_map.max_state_seeds, 0u, __ATOMIC_RELEASE);
+  CHECK(!cmss_state_map_budget_available(shada));
+  __atomic_store_n(&shada->state_map.max_state_seeds, 2u, __ATOMIC_RELEASE);
+  __atomic_store_n(&shada->state_map.state_only_count, 1u, __ATOMIC_RELEASE);
+  CHECK(cmss_state_map_budget_available(shada));
+  __atomic_store_n(&shada->state_map.state_only_count, 2u, __ATOMIC_RELEASE);
+  CHECK(!cmss_state_map_budget_available(shada));
+
+  shared_data_dtor(2, shada);
+  CHECK(!munmap(shada, sizeof(*shada)));
+  puts("PASS: shared state_map detects new states/transitions, ignores sentinel, enforces budget");
+}
+int main(void) { alarm(15); boundaries(); producers(); validation(); state_map_api(); return 0; }

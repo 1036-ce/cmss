@@ -43,6 +43,8 @@ void shared_data_init_sized(const int slave_cnt, shared_data_t* shada, size_t ma
   }
   if (msg_queue_init(&shada->msg_que) != IPC_OK) shared_data_fail(shada);
   cvg_map_init(&shada->cvg_map);
+  memset(&shada->state_map, 0, sizeof(shada->state_map));
+  __atomic_store_n(&shada->state_map.max_state_seeds, CMSS_DEFAULT_MAX_STATE_SEEDS, __ATOMIC_RELAXED);
   unsigned char id[16]; size_t used = 0;
   while (used < sizeof(id)) {
     ssize_t got = getrandom(id + used, sizeof(id) - used, 0);
@@ -92,6 +94,69 @@ uint32_t shared_data_bootstrap_state(const shared_data_t *shada) {
 void shared_data_set_bootstrap_state(shared_data_t *shada, uint32_t state) {
   if (!shada) return;
   __atomic_store_n(&shada->bootstrap_ready, state, __ATOMIC_RELEASE);
+}
+
+static uint32_t state_map_hash_u64(uint64_t x) {
+  x += UINT64_C(0x9e3779b97f4a7c15);
+  x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+  x = x ^ (x >> 31);
+  return (uint32_t)(x & (CMSS_STATE_MAP_BITS - 1u));
+}
+
+static uint32_t state_map_state_bit(uint32_t state_id) {
+  return state_map_hash_u64((UINT64_C(0x53544154) << 32) | (uint64_t)state_id);
+}
+
+static uint32_t state_map_edge_bit(uint32_t prev_id, uint32_t cur_id) {
+  return state_map_hash_u64(((uint64_t)prev_id << 32) | (uint64_t)cur_id);
+}
+
+static bool state_map_bit_is_new(const cmss_state_map_t *sm, uint32_t bit) {
+  uint8_t mask = (uint8_t)(1u << (bit & 7u));
+  uint8_t v = __atomic_load_n(&sm->bits[bit >> 3], __ATOMIC_RELAXED);
+  return (v & mask) == 0;
+}
+
+static bool state_map_bit_claim(cmss_state_map_t *sm, uint32_t bit) {
+  uint8_t mask = (uint8_t)(1u << (bit & 7u));
+  uint8_t prev = __atomic_fetch_or(&sm->bits[bit >> 3], mask, __ATOMIC_ACQ_REL);
+  return (prev & mask) == 0;
+}
+
+bool cmss_state_map_has_new(const shared_data_t *shada, const uint32_t *seq, uint32_t count) {
+  if (!shada || !seq || count <= 1u) return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (state_map_bit_is_new(&shada->state_map, state_map_state_bit(seq[i]))) return true;
+    if (i > 0 && state_map_bit_is_new(&shada->state_map, state_map_edge_bit(seq[i - 1], seq[i]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool cmss_state_map_claim(shared_data_t *shada, const uint32_t *seq, uint32_t count) {
+  if (!shada || !seq || count <= 1u) return false;
+  bool claimed = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (state_map_bit_claim(&shada->state_map, state_map_state_bit(seq[i]))) claimed = true;
+    if (i > 0 && state_map_bit_claim(&shada->state_map, state_map_edge_bit(seq[i - 1], seq[i]))) {
+      claimed = true;
+    }
+  }
+  return claimed;
+}
+
+void cmss_state_map_mark(shared_data_t *shada, const uint32_t *seq, uint32_t count) {
+  (void)cmss_state_map_claim(shada, seq, count);
+}
+
+bool cmss_state_map_budget_available(const shared_data_t *shada) {
+  if (!shada) return false;
+  uint32_t cap = __atomic_load_n(&shada->state_map.max_state_seeds, __ATOMIC_ACQUIRE);
+  if (!cap) return false;
+  uint32_t used = __atomic_load_n(&shada->state_map.state_only_count, __ATOMIC_ACQUIRE);
+  return used < cap;
 }
 
 const char *shared_data_error(const shared_data_t *s, size_t size, const char *expected, bool check_cwd) {

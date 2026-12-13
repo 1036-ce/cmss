@@ -265,6 +265,7 @@ extern unsigned int *(*extract_response_codes)(unsigned char *, unsigned int, un
 extern region_t *(*extract_requests)(unsigned char *, unsigned int, unsigned int *);
 extern fuzz_stats_ctx_t stats_ctx;
 extern cmss_client_t client;
+extern u8 last_exec_has_new_state;
 void setup_ipsm();
 void destroy_ipsm();
 u32 get_state_index(u32 state_id);

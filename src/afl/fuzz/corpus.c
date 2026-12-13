@@ -830,7 +830,8 @@ void write_to_testcase(void* mem, u32 len) {
 
 }
 
-static bool publish_seed_to_master(struct queue_entry *q, const u8 *use_mem, bool is_bootstrap) {
+static bool publish_seed_to_master(struct queue_entry *q, const u8 *use_mem,
+                                   bool is_bootstrap, uint32_t extra_flags) {
   if (!client.shada || !client.shada->payload_slot_size) return true;
   if (is_bootstrap && client.sid != 0) return true;
   if (!q || !use_mem || !q->len || !q->region_count || q->region_count > CMSS_MAX_SEED_REGIONS) {
@@ -887,13 +888,18 @@ static bool publish_seed_to_master(struct queue_entry *q, const u8 *use_mem, boo
     for (u32 k = 0; k < q->regions[i].state_count; ++k) {
       wire_states[offset++] = q->regions[i].state_sequence[k];
     }
+    if (is_bootstrap && q->regions[i].state_count > 1) {
+      cmss_state_map_mark(client.shada, q->regions[i].state_sequence, q->regions[i].state_count);
+    }
   }
   cmss_seed_payload_hdr_t hdr;
   memset(&hdr, 0, sizeof(hdr));
   hdr.magic = CMSS_SEED_PAYLOAD_MAGIC;
   hdr.flags = (is_bootstrap ? CMSS_SEED_FLAG_INITIAL : 0u) |
               (q->has_new_cov ? CMSS_SEED_FLAG_NEW_COV : 0u) |
-              (q->var_behavior ? CMSS_SEED_FLAG_VAR : 0u);
+              (q->var_behavior ? CMSS_SEED_FLAG_VAR : 0u) |
+              (q->partial_cal ? CMSS_SEED_FLAG_PARTIAL_CAL : 0u) |
+              extra_flags;
   hdr.seed_len = q->len;
   hdr.region_count = q->region_count;
   hdr.total_state_entries = total_states;
@@ -923,7 +929,7 @@ static bool publish_seed_to_master(struct queue_entry *q, const u8 *use_mem, boo
 }
 
 static bool publish_bootstrap_seed(struct queue_entry *q, const u8 *use_mem) {
-  return publish_seed_to_master(q, use_mem, true);
+  return publish_seed_to_master(q, use_mem, true, 0u);
 }
 
 static u8 *flatten_kl_messages_buf(klist_t(lms) *msgs, u32 max_msgs, u32 *len_out) {
@@ -1474,10 +1480,17 @@ u8 save_if_interesting(char** argv, void* mem, u32 len, u8 fault) {
 
   if (fault == crash_mode) {
 
-    /* Fast-path read-only check against shared cvg_map; calibrate locally before
-       atomically claiming new bits so aborted calibrations never pollute cvg_map. */
+    /* Fast-path read-only check against shared cvg_map and (in centralized
+       state-aware mode) shared state_map; calibrate locally before atomically
+       claiming so aborted calibrations never pollute shared state. */
 
-    if (!cmss_client_has_new_bits(&client, trace_bits)) {
+    bool centralized = (client.shada && client.shada->payload_slot_size > 0);
+    u8 has_cov = cmss_client_has_new_bits(&client, trace_bits);
+    u8 has_state = (centralized && state_aware_mode && last_exec_has_new_state &&
+                    cmss_state_map_budget_available(client.shada)) ? 1 : 0;
+    last_exec_has_new_state = 0;
+
+    if (!has_cov && !has_state) {
       if (crash_mode) {
         total_crashes++;
       }
@@ -1495,28 +1508,56 @@ u8 save_if_interesting(char** argv, void* mem, u32 len, u8 fault) {
       FATAL("Unable to execute target application");
     }
 
-    if (stop_soon || res != crash_mode) {
+    bool cov_claimed = (res == crash_mode);
+    bool allow_state_only = (centralized && state_aware_mode && res == FAULT_NOBITS &&
+                             cmss_state_map_budget_available(client.shada));
+
+    if (stop_soon || (!cov_claimed && !allow_state_only)) {
       if (cand.trace_mini) ck_free(cand.trace_mini);
       return 0;
     }
 
-    hnb = cand.has_new_cov ? 2 : 1;
+    hnb = cov_claimed ? (cand.has_new_cov ? 2 : 1) : 0;
 
-    if (client.shada && client.shada->payload_slot_size > 0) {
+    if (centralized) {
       u32 full_len = 0;
       u8 *raw_buf = flatten_kl_messages_buf(kl_messages, messages_sent, &full_len);
-      if (raw_buf && full_len) {
+      if (!raw_buf || !full_len) {
+        if (raw_buf) ck_free(raw_buf);
+        if (cand.trace_mini) ck_free(cand.trace_mini);
+        return 0;
+      }
+
+      uint32_t extra_flags = 0u;
+      bool state_claimed = false;
+      unsigned int st_cnt = 0;
+      unsigned int *st_seq = NULL;
+      if (state_aware_mode && response_buf_size && response_bytes && extract_response_codes) {
+        st_seq = (*extract_response_codes)(response_buf, response_buf_size, &st_cnt);
+        if (st_seq && st_cnt > 1) {
+          if (cov_claimed || cmss_state_map_budget_available(client.shada)) {
+            state_claimed = cmss_state_map_claim(client.shada, st_seq, st_cnt);
+          }
+        }
+      }
+      if (!cov_claimed && !state_claimed) {
+        if (st_seq) ck_free(st_seq);
+        ck_free(raw_buf);
+        if (cand.trace_mini) ck_free(cand.trace_mini);
+        return 0;
+      }
+      if (state_claimed) extra_flags |= CMSS_SEED_FLAG_NEW_STATE;
+      if (!cov_claimed && state_claimed) extra_flags |= CMSS_SEED_FLAG_STATE_ONLY;
+
+      {
         cand.len = full_len;
         cand.depth = cur_depth + 1;
         if (cand.depth > max_depth) max_depth = cand.depth;
         cand.generating_state_id = target_state_id;
-        cand.has_new_cov = (hnb == 2) ? 1 : 0;
+        cand.has_new_cov = (cov_claimed && hnb == 2) ? 1 : 0;
         cand.regions = convert_kl_messages_to_regions(kl_messages, &cand.region_count, messages_sent);
         if (state_aware_mode && response_buf_size && response_bytes) {
-          unsigned int st_cnt = 0;
-          unsigned int *st_seq = (*extract_response_codes)(response_buf, response_buf_size, &st_cnt);
-          cand.unique_state_count = get_unique_state_count(st_seq, st_cnt);
-          ck_free(st_seq);
+          cand.unique_state_count = st_seq ? get_unique_state_count(st_seq, st_cnt) : 0;
           update_region_annotations(&cand);
         }
 
@@ -1552,10 +1593,10 @@ u8 save_if_interesting(char** argv, void* mem, u32 len, u8 fault) {
         }
 
         if (cand.region_count > 0) {
-          if (publish_seed_to_master(&cand, submit_bytes, false)) {
+          if (publish_seed_to_master(&cand, submit_bytes, false, extra_flags)) {
             cmss_client_record_discovery(&client, 1);
             queued_paths++;
-            if (hnb == 2) queued_with_cov++;
+            if (cov_claimed && hnb == 2) queued_with_cov++;
             if (cand.var_behavior) queued_variable++;
             last_path_time = get_cur_time();
             keeping = 1;
@@ -1577,6 +1618,7 @@ u8 save_if_interesting(char** argv, void* mem, u32 len, u8 fault) {
         }
         ck_free(raw_buf);
       }
+      if (st_seq) ck_free(st_seq);
       if (cand.trace_mini) ck_free(cand.trace_mini);
       return keeping;
     }

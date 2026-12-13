@@ -126,6 +126,9 @@ struct master_session {
   cmss_slot_ref_t last_task_ref[MAX_PROCESS_CNT]{};
   uint64_t uplink_received = 0, seeds_received = 0, seeds_archived = 0;
   uint64_t seeds_deduped = 0, seeds_failed = 0, downlink_broadcasts = 0;
+  uint64_t seeds_state_archived = 0, seeds_state_deduped = 0, seeds_state_capped = 0;
+  uint64_t seeds_partial_cal = 0;
+  uint32_t max_state_seeds = CMSS_DEFAULT_MAX_STATE_SEEDS;
   uint64_t get_seed_requests = 0, seed_tasks_dispatched = 0;
   uint64_t get_seed_served[MAX_PROCESS_CNT]{};
   uint64_t submit_received[MAX_PROCESS_CNT]{};

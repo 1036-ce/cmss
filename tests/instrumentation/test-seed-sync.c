@@ -182,6 +182,123 @@ int main(int argc, char **argv) {
     CHECK(cvg_map_get(client.cvg_map, (int)untouched) == 0xff);
     cleanup_script = NULL;
     puts("PASS: calibrate-before-claim preserves cvg_map on abort, claims on success, suppresses dupes, no fuzz_bitmap");
+  } else if (!strcmp(argv[3], "partial-cal")) {
+    max_seed_region_count = 2;
+    exec_tmout = 100;
+    fast_cal = 1; /* stage_max = 3 */
+    /* Populate kl_messages via one clean run first, then reset cvg_map to test calibration directly. */
+    CHECK(!common_fuzz_stuff(target, (u8 *)sample, sizeof(sample) - 1));
+    CHECK(queued_paths == 1);
+    u32 base_covered = cvg_map_count_non_255(client.cvg_map);
+    CHECK(base_covered > 0);
+
+    /* A) Timeout on calibration round 0 (completed_runs == 0) must discard and NOT claim cvg_map. */
+    u32 bit0 = 0;
+    while (bit0 < MAP_SIZE && cvg_map_get(client.cvg_map, (int)bit0) != 0xff) ++bit0;
+    CHECK(bit0 < MAP_SIZE);
+    memset(trace_bits, 0, MAP_SIZE);
+    trace_bits[bit0] = 1;
+    messages_sent = 2;
+    cleanup_script = (u8 *)"sleep 1";
+    u8 kept0 = save_if_interesting(target, (u8 *)sample, sizeof(sample) - 1, FAULT_NONE);
+    cleanup_script = NULL;
+    CHECK(kept0 == 0);
+    CHECK(stop_soon == 0);
+    CHECK(queued_paths == 1);
+    CHECK(cvg_map_get(client.cvg_map, (int)bit0) == 0xff);
+
+    /* B) Clean calibration round 0 followed by transient FAULT_TMOUT on round 1 must keep seed,
+       claim cvg_map, mark var_behavior, and preserve clean response_buf_size/messages_sent. */
+    u32 bit1 = bit0;
+    memset(trace_bits, 0, MAP_SIZE);
+    trace_bits[bit1] = 1;
+    messages_sent = 2;
+    write_file("cal_cnt", "0\n", 2);
+    cleanup_script = (u8 *)"c=$(cat cal_cnt); c=$((c+1)); echo $c > cal_cnt; if [ \"$c\" -ge 2 ]; then sleep 1; fi";
+    u8 kept1 = save_if_interesting(target, (u8 *)sample, sizeof(sample) - 1, FAULT_NONE);
+    cleanup_script = NULL;
+    CHECK(kept1 == 1);
+    CHECK(stop_soon == 0);
+    CHECK(queued_paths == 2);
+    CHECK(cvg_map_get(client.cvg_map, (int)bit1) != 0xff);
+    CHECK(queued_variable >= 1);
+    CHECK(messages_sent == 2);
+    CHECK(response_buf != NULL && response_buf_size > 0);
+    CHECK(memmem(response_buf, (size_t)response_buf_size, "201 SYNC", 8) != NULL);
+    CHECK(response_bytes != NULL && response_bytes[0] > 0 && response_bytes[1] > response_bytes[0]);
+
+    /* C) In centralized mode, partial calibration publishes SUBMIT_SEED with PARTIAL_CAL | VAR. */
+    size_t full_sz = shared_data_total_size(2);
+    shared_data_t *full_shada = calloc(1, full_sz); CHECK(full_shada);
+    shared_data_init_sized(2, full_shada, full_sz);
+    shared_data_dtor(2, client.shada); free(client.shada);
+    client = (cmss_client_t){.sid = 1, .shada = full_shada,
+      .msg_que = &full_shada->msg_que, .ring_buf = &full_shada->ring_bufs[1],
+      .cvg_map = &full_shada->cvg_map};
+    ipc_pending_init(&client.pending, CMSS_PENDING_BUDGET, CMSS_REQUEST_TIMEOUT_MS);
+    mss_message_t ack = {.cmd = SUBMIT_ACK, .from = -1, .to = 1, .request_id = 1, .len = 0};
+    CHECK(ring_buf_push_msg(client.ring_buf, (char *)&ack, message_real_length(&ack)) == IPC_OK);
+    memset(trace_bits, 0, MAP_SIZE);
+    trace_bits[0] = 1;
+    messages_sent = 2;
+    write_file("cal_cnt", "0\n", 2);
+    cleanup_script = (u8 *)"c=$(cat cal_cnt); c=$((c+1)); echo $c > cal_cnt; if [ \"$c\" -ge 2 ]; then sleep 1; fi";
+    u8 kept2 = save_if_interesting(target, (u8 *)sample, sizeof(sample) - 1, FAULT_NONE);
+    cleanup_script = NULL;
+    CHECK(kept2 == 1);
+    mss_message_t sent; int length = 0;
+    CHECK(msg_queue_try_get_msg(client.msg_que, (char *)&sent, sizeof(sent), &length) == IPC_OK);
+    CHECK(sent.cmd == SUBMIT_SEED && sent.from == 1);
+    size_t cap = 0;
+    uint8_t *slot = shared_data_uplink_slot(full_shada, 1, &cap); CHECK(slot);
+    cmss_seed_payload_hdr_t hdr;
+    memcpy(&hdr, slot, sizeof(hdr));
+    CHECK(hdr.magic == CMSS_SEED_PAYLOAD_MAGIC);
+    CHECK((hdr.flags & CMSS_SEED_FLAG_PARTIAL_CAL) != 0);
+    CHECK((hdr.flags & CMSS_SEED_FLAG_VAR) != 0);
+    puts("PASS: round-0 timeout discards cleanly; >=1 clean round + transient timeout keeps seed, claims cvg_map & sets PARTIAL_CAL");
+  } else if (!strcmp(argv[3], "state-trigger")) {
+    /* Replace legacy shared_data with full centralized payload-slot layout. */
+    size_t full_sz = shared_data_total_size(2);
+    shared_data_t *full_shada = calloc(1, full_sz); CHECK(full_shada);
+    shared_data_init_sized(2, full_shada, full_sz);
+    shared_data_dtor(2, client.shada); free(client.shada);
+    client = (cmss_client_t){.sid = 1, .shada = full_shada,
+      .msg_que = &full_shada->msg_que, .ring_buf = &full_shada->ring_bufs[1],
+      .cvg_map = &full_shada->cvg_map};
+    ipc_pending_init(&client.pending, CMSS_PENDING_BUDGET, CMSS_REQUEST_TIMEOUT_MS);
+
+    /* Clear all cvg_map bits so code coverage cannot trigger; only state/transition can. */
+    memset(full_shada->cvg_map.data, 0, CVG_MAP_SIZE);
+    state_aware_mode = 1;
+    active_task_mode = 1;
+    max_seed_region_count = 2;
+    extract_response_codes = extract_response_codes_rtsp;
+    protocol_name = (u8 *)"RTSP";
+
+    /* Pre-enqueue SUBMIT_ACK for request_id=1 so client wait completes cleanly. */
+    mss_message_t ack = {.cmd = SUBMIT_ACK, .from = -1, .to = 1, .request_id = 1, .len = 0};
+    CHECK(ring_buf_push_msg(client.ring_buf, (char *)&ack, message_real_length(&ack)) == IPC_OK);
+
+    CHECK(!common_fuzz_stuff(target, (u8 *)sample, sizeof(sample) - 1));
+    CHECK(queued_paths == 1);
+    mss_message_t sent; int length = 0;
+    CHECK(msg_queue_try_get_msg(client.msg_que, (char *)&sent, sizeof(sent), &length) == IPC_OK);
+    CHECK(sent.cmd == SUBMIT_SEED && sent.from == 1);
+    size_t cap = 0;
+    uint8_t *slot = shared_data_uplink_slot(full_shada, 1, &cap); CHECK(slot);
+    cmss_seed_payload_hdr_t hdr;
+    memcpy(&hdr, slot, sizeof(hdr));
+    CHECK(hdr.magic == CMSS_SEED_PAYLOAD_MAGIC);
+    CHECK((hdr.flags & CMSS_SEED_FLAG_NEW_STATE) != 0);
+    CHECK((hdr.flags & CMSS_SEED_FLAG_STATE_ONLY) != 0);
+    CHECK((hdr.flags & CMSS_SEED_FLAG_NEW_COV) == 0);
+
+    /* Second identical run has neither new coverage nor new state/transition -> suppressed. */
+    CHECK(!common_fuzz_stuff(target, (u8 *)sample, sizeof(sample) - 1));
+    CHECK(queued_paths == 1);
+    CHECK(msg_queue_try_get_msg(client.msg_que, (char *)&sent, sizeof(sent), &length) == IPC_EMPTY);
+    puts("PASS: new state/transition triggers STATE_ONLY submit without new coverage and deduplicates repeat");
   } else if (!strcmp(argv[3], "outbound")) {
     max_seed_region_count = 2;
     CHECK(!common_fuzz_stuff(target, (u8 *)sample, sizeof(sample)-1));

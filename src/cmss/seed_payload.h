@@ -12,9 +12,12 @@ extern "C" {
 
 #define CMSS_SEED_PAYLOAD_MAGIC UINT32_C(0x53454544)
 #define CMSS_SEED_TASK_MAGIC    UINT32_C(0x5441534B)
-#define CMSS_SEED_FLAG_INITIAL  (1u << 0)
-#define CMSS_SEED_FLAG_NEW_COV  (1u << 1)
-#define CMSS_SEED_FLAG_VAR      (1u << 2)
+#define CMSS_SEED_FLAG_INITIAL     (1u << 0)
+#define CMSS_SEED_FLAG_NEW_COV     (1u << 1)
+#define CMSS_SEED_FLAG_VAR         (1u << 2)
+#define CMSS_SEED_FLAG_NEW_STATE   (1u << 3)
+#define CMSS_SEED_FLAG_STATE_ONLY  (1u << 4)
+#define CMSS_SEED_FLAG_PARTIAL_CAL (1u << 5)
 
 #define CMSS_TASK_FLAG_RUN_DET     (1u << 0)
 #define CMSS_TASK_FLAG_STATE_AWARE (1u << 1)

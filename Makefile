@@ -126,6 +126,7 @@ test-ipc: $(OUT)/checks/test-ipc $(OUT)/checks/test-ipc-session
 	$(OUT)/checks/test-ipc-session centralized-loop $(OUT)/checks
 	$(OUT)/checks/test-ipc-session favor-scheduler $(OUT)/checks
 	$(OUT)/checks/test-ipc-session donor-bundle $(OUT)/checks
+	$(OUT)/checks/test-ipc-session state-seeds $(OUT)/checks
 $(OUT)/checks/test-ipc: tests/instrumentation/test-ipc.c $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
@@ -141,6 +142,8 @@ test-seed-sync: $(OUT)/checks/test-seed-sync $(OUT)/checks/sync-server
 	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks interrupted-read
 	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks stop
 	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks claim-guard
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks partial-cal
+	$(OUT)/checks/test-seed-sync $(abspath $(OUT)/checks/sync-server) $(OUT)/checks state-trigger
 $(OUT)/checks/test-seed-sync: tests/instrumentation/test-seed-sync.c $(FUZZ_OBJ) $(NET) $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LDLIBS) -Wl,--wrap=read

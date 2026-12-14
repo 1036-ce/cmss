@@ -135,7 +135,9 @@ def run(target, duration, tag="latest", instances=None, output=None, root=ROOT):
                 raise Blocked("Unsupported image bench runner API; rebuild this tag")
             result["image_metadata"] = metadata["metadata"]
             mount = f"type=bind,src={output},dst=/work"
-            argv = ["docker", "create", "--pull=never", "--init", "--network=none",
+            # Payload slots alone use 4 MiB per instance; leave room for the
+            # fixed queues and AFL maps even at the supported 128 instances.
+            argv = ["docker", "create", "--shm-size=2g", "--pull=never", "--init", "--network=none",
                     "--cap-add=SYS_ADMIN", "--cap-add=NET_ADMIN", "--stop-signal=SIGINT",
                     "--mount", mount, image_id, "python3", "-m", "bench.common.container", "/work/request.json"]
             if target == "forked-daapd":

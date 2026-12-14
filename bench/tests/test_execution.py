@@ -289,7 +289,7 @@ class ProgressTests(unittest.TestCase):
 
 
 class HostTests(unittest.TestCase):
-    def run_snapshots(self, root, snapshots, status="PASS", target="live555", final_state=None):
+    def run_snapshots(self, root, snapshots, status="PASS", target="live555", final_state=None, instances=None):
         output = root / target
         attach = mock.Mock(returncode=0)
         frames = iter(snapshots)
@@ -330,7 +330,7 @@ class HostTests(unittest.TestCase):
                 mock.patch.object(execution.subprocess, "Popen", return_value=attach), \
                 mock.patch.object(execution.time, "sleep") as sleep, \
                 contextlib.redirect_stdout(stream):
-            code = execution.run(target, 60, output=output, root=root)
+            code = execution.run(target, 60, output=output, root=root, instances=instances)
         self.assertTrue(all(call == mock.call(1) for call in sleep.call_args_list))
         self.assertTrue(json.loads((output / "result.json").read_text())["container_removed"])
         return code, stream.getvalue()
@@ -344,6 +344,19 @@ class HostTests(unittest.TestCase):
                     self.assertEqual(code, 0)
                     result = json.loads((root / target / "result.json").read_text())
                     self.assertEqual("--cap-add=SYS_PTRACE" in result["create_command"], target == "forked-daapd")
+                    self.assertIn("--shm-size=2g", result["create_command"])
+
+    def test_large_instance_containers_receive_shared_memory_capacity(self):
+        for instances in (16, 32, 64, 128):
+            with self.subTest(instances=instances), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                code, _ = self.run_snapshots(root, [], instances=instances)
+                self.assertEqual(code, 0)
+                result = json.loads((root / "live555/result.json").read_text())
+                create = result["create_command"]
+                self.assertEqual(create.count("--shm-size=2g"), 1)
+                self.assertLess(create.index("--shm-size=2g"), create.index("sha256:fixture"))
+                self.assertEqual(result["instances"], instances)
 
     def test_readiness_configuration_and_timeout_do_not_skip_initial_seeds(self):
         ready_targets = {target for target in config.SUPPORTED_TARGETS

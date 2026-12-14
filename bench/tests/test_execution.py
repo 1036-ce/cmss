@@ -335,6 +335,26 @@ class HostTests(unittest.TestCase):
         self.assertTrue(json.loads((output / "result.json").read_text())["container_removed"])
         return code, stream.getvalue()
 
+    def test_ptrace_capability_is_limited_to_forked_daapd(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for target in sorted(config.SUPPORTED_TARGETS):
+                with self.subTest(target=target):
+                    code, _ = self.run_snapshots(root, [], target=target)
+                    self.assertEqual(code, 0)
+                    result = json.loads((root / target / "result.json").read_text())
+                    self.assertEqual("--cap-add=SYS_PTRACE" in result["create_command"], target == "forked-daapd")
+
+    def test_readiness_configuration_and_timeout_do_not_skip_initial_seeds(self):
+        ready_targets = {target for target in config.SUPPORTED_TARGETS
+                         if config.load(target)["bench"]["env"].get("CMSS_TARGET_READY") == "socket"}
+        self.assertEqual(ready_targets, {"kamailio", "forked-daapd"})
+        settings = config.load("forked-daapd")["bench"]
+        args = settings["afl_fuzz_args"]
+        self.assertNotIn("-D", args)
+        self.assertEqual(args[args.index("-t") + 1], "15000")
+        self.assertEqual(settings["startup_timeout_seconds"], 600)
+
     def test_polling_formats_snapshots_and_reads_terminal_state(self):
         with tempfile.TemporaryDirectory() as temporary:
             code, text = self.run_snapshots(Path(temporary), [

@@ -16,6 +16,6 @@ int __wrap_main(int argc, char **argv) {
   if (mode && !strcmp(mode, "never")) for (;;) pause();
   if (mode && !strcmp(mode, "exit")) _exit(3);
   if (mode && !strcmp(mode, "crash")) raise(SIGSEGV);
-  usleep(150000);
+  usleep(mode && !strcmp(mode, "tcp6-slow") ? 1200000 : 150000);
   return __real_main(argc, argv);
 }

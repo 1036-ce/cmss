@@ -31,8 +31,9 @@ def run_case(binaries, root, mode, enabled):
         env["CMSS_TARGET_READY"] = "typo"
     ports = []
     reservations = []
+    tcp = mode.startswith("tcp")
     for slot in range(2):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
         sock.bind(("127.0.0.1", 0))
         ports.append(sock.getsockname()[1])
         reservations.append(sock)
@@ -42,9 +43,10 @@ def run_case(binaries, root, mode, enabled):
         (runtime / f"work{slot}").mkdir()
         directory = runtime / f"input{slot}"
         directory.mkdir()
-        (directory / "seed").write_bytes(b"OPTIONS sip:test@127.0.0.1 SIP/2.0\r\nCSeq: 1 OPTIONS\r\n\r\n")
-        commands.append([str(binaries / "afl-fuzz"), "-i", f"input{slot}", "-N", f"udp://127.0.0.1/{port}",
-                         "-P", "SIP", "-t", "300" if mode == "never" else "5000" if mode == "stop" else "1000", "-m", "none",
+        (directory / "seed").write_bytes(b"GET / HTTP/1.0\r\n\r\n" if tcp else b"OPTIONS sip:test@127.0.0.1 SIP/2.0\r\nCSeq: 1 OPTIONS\r\n\r\n")
+        timeout = "300" if mode in ("never", "tcp6-only") else "5000" if mode == "stop" else "3000" if mode == "tcp6-slow" else "1000"
+        commands.append([str(binaries / "afl-fuzz"), "-i", f"input{slot}", "-N", f"{'tcp' if tcp else 'udp'}://127.0.0.1/{port}",
+                         "-P", "HTTP" if tcp else "SIP", "-t", timeout, "-m", "none",
                          *(["-D", "350000"] if mode == "minimum-delay" else []),
                          str(binaries / "checks/ready-server"), str(port), f"capture{slot}"])
     (runtime / "launch.json").write_text(json.dumps({"commands": commands, "ports": ports}))
@@ -58,8 +60,8 @@ def run_case(binaries, root, mode, enabled):
         process = subprocess.Popen(command, cwd=runtime, env=env, stdout=log, stderr=log)
         started = time.monotonic()
         try:
-            if mode in ("normal", "minimum-delay"):
-                while time.monotonic() - started < 30:
+            if mode in ("normal", "minimum-delay", "tcp4", "tcp6", "udp6", "tcp6-slow"):
+                while time.monotonic() - started < (90 if mode == "tcp6-slow" else 30):
                     if process.poll() is not None:
                         raise AssertionError("CMSS exited before all fuzzers were ready")
                     logs = [runtime / f"slave{i}.log" for i in range(2)]
@@ -78,6 +80,10 @@ def run_case(binaries, root, mode, enabled):
                     for slot in range(2):
                         captures = [int(n) for n in (runtime / f"capture{slot}").read_text().splitlines()]
                         assert captures and min(captures) >= 350000, captures
+                if mode == "tcp6-slow":
+                    for slot in range(2):
+                        captures = [int(n) for n in (runtime / f"capture{slot}").read_text().splitlines()]
+                        assert captures and min(captures) >= 1200000, captures
                 return {"status": "PASS", "initial_execs": initial, "final_execs": final}
             if mode == "stop":
                 deadline = time.monotonic() + 10
@@ -102,9 +108,11 @@ def run_case(binaries, root, mode, enabled):
             content = (runtime / "process.log").read_text(errors="replace")
             content += "\n".join(p.read_text(errors="replace") for p in runtime.glob("slave*.log"))
             assert "No instrumentation detected" not in content, content
-            expected = {"never": "readiness timeout", "exit": "exited before socket readiness", "crash": "crash",
+            expected = {"never": "readiness timeout", "tcp6-only": "readiness timeout", "exit": "exited before socket readiness", "crash": "crash",
                         "invalid": "invalid cmss_target_ready"}[mode]
             assert expected in content.lower(), content
+            if mode == "tcp6-only":
+                assert not list(runtime.glob("capture*")), "Sent traffic to an IPv6-only listener"
             return {"status": "PASS", "expected_failure": expected}
         finally:
             if process.poll() is None:
@@ -128,7 +136,7 @@ def main():
         if SHM.exists():
             raise RuntimeError("Shared memory is occupied")
         try:
-            for mode in (["normal"] if args.legacy else ["normal", "minimum-delay", "never", "exit", "crash", "stop", "invalid"]):
+            for mode in (["normal"] if args.legacy else ["normal", "minimum-delay", "tcp4", "tcp6", "udp6", "tcp6-slow", "tcp6-only", "never", "exit", "crash", "stop", "invalid"]):
                 result["cases"][mode] = run_case(args.binaries.resolve(), root, mode, not args.legacy)
             result["status"] = "PASS"
         finally:

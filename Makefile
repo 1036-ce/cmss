@@ -55,7 +55,7 @@ test-target-ready: $(OUT)/checks/test-target-ready
 	$<
 $(OUT)/checks/test-target-ready: tests/instrumentation/test-target-ready.c $(OBJ)/src/afl/fuzz/readiness.o
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ -Wl,--wrap=fopen
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ -Wl,--wrap=fopen -Wl,--wrap=readlink -Wl,--wrap=recvmsg
 .PHONY: test-bounds-metrics
 test-bounds-metrics: $(OUT)/checks/test-bounds-metrics $(OUT)/cmss $(OUT)/checks/shutdown-client
 	$< $(abspath $(OUT)) $(OUT)/checks

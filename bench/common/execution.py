@@ -138,6 +138,10 @@ def run(target, duration, tag="latest", instances=None, output=None, root=ROOT):
             argv = ["docker", "create", "--pull=never", "--init", "--network=none",
                     "--cap-add=SYS_ADMIN", "--cap-add=NET_ADMIN", "--stop-signal=SIGINT",
                     "--mount", mount, image_id, "python3", "-m", "bench.common.container", "/work/request.json"]
+            if target == "forked-daapd":
+                # The daemon drops euid before listening. Readiness must still
+                # identify its socket through /proc/<pid>/fd, not just its netns.
+                argv[2:2] = ["--cap-add=SYS_PTRACE"]
             if target != "live555":
                 # docker-default AppArmor prohibits bind mounts even with SYS_ADMIN.
                 # Keep the default seccomp policy; only the mount-capable adapters

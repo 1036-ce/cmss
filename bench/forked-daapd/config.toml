@@ -8,7 +8,7 @@ target_args = ["-d","0","-c","/opt/cmss-state/forked-daapd.conf","-P","/opt/cmss
 workdir = "{run_dir}"
 startup_timeout_seconds = 600
 shutdown_timeout_seconds = 20
-stalled_timeout_seconds = 20
+stalled_timeout_seconds = 120
 
 [bench.env]
 AFL_NO_UI = "1"

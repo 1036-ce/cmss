@@ -1032,6 +1032,91 @@ static void state_seeds() {
   CHECK(!munmap(s, total));
   puts("PASS: master validates STATE_ONLY seeds against exact IPSM, tags ',state', and filters duplicate edges");
 }
+static void stale_args() {
+  size_t total = shared_data_total_size(2);
+  auto *s = (shared_data_t *)mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(s != MAP_FAILED);
+  shared_data_init_sized(2, s, total);
+  auto c1 = local(s, 1);
+  c1.config_request = 1;
+
+  /* 1) Once bootstrap_ready == READY, stale startup ARGS retries must be dropped without enqueuing ARGS_ENSURE. */
+  shared_data_set_bootstrap_state(s, CMSS_BOOTSTRAP_READY);
+  args_t args = args_common(1);
+  mss_message_t stale{};
+  stale.cmd = ARGS;
+  stale.from = -1;
+  stale.to = 1;
+  stale.request_id = 1;
+  stale.len = sizeof(args);
+  memcpy(stale.data, &args, sizeof(args));
+  CHECK(ring_buf_push_msg(&s->ring_bufs[1], (char *)&stale, message_real_length(&stale)) == IPC_OK);
+
+  mss_message_t unused{};
+  CHECK(cmss_client_try_fetch(&c1, &unused) == IPC_EMPTY);
+  CHECK(c1.pending.bytes == 0);
+  mss_message_t up{};
+  int up_len = 0;
+  CHECK(msg_queue_try_get_msg(&s->msg_que, (char *)&up, sizeof(up), &up_len) == IPC_EMPTY);
+
+  /* 2) Even if msg_que is transiently IPC_BUSY when SEED_TASK arrives, cmss_client_get_seed()
+     must drain any remaining unsent control frame in c->pending before returning to fuzz_one(). */
+  uint8_t *dslot = shared_data_downlink_slot(s, 1, nullptr);
+  CHECK(dslot != nullptr);
+  cmss_seed_task_hdr_t thdr{};
+  thdr.magic = CMSS_SEED_TASK_MAGIC;
+  thdr.seed_id = 0;
+  thdr.seed_len = 4;
+  thdr.region_count = 1;
+  thdr.m2_start_region_id = 0;
+  thdr.m2_region_count = 1;
+  thdr.perf_score = 100;
+  thdr.global_pool_size = 1;
+  thdr.global_queue_cycle = 1;
+  cmss_wire_region_t treg = {0, 3, 0, 0};
+  size_t off = 0;
+  memcpy(dslot + off, &thdr, sizeof(thdr)); off += sizeof(thdr);
+  memcpy(dslot + off, "PING", 4); off += 4;
+  memcpy(dslot + off, &treg, sizeof(treg)); off += sizeof(treg);
+  cmss_slot_ref_t tref{static_cast<uint32_t>(off), 0};
+  mss_message_t task_msg{};
+  task_msg.cmd = SEED_TASK;
+  task_msg.from = -1;
+  task_msg.to = 1;
+  task_msg.request_id = 1;
+  task_msg.origin_sid = -1;
+  task_msg.len = sizeof(tref);
+  memcpy(task_msg.data, &tref, sizeof(tref));
+  CHECK(ring_buf_push_msg(&s->ring_bufs[1], (char *)&task_msg, message_real_length(&task_msg)) == IPC_OK);
+
+  mss_message_t unsent_ack{};
+  unsent_ack.cmd = ARGS_ENSURE;
+  unsent_ack.from = 1;
+  unsent_ack.to = -1;
+  unsent_ack.request_id = 1;
+  CHECK(ipc_pending_add(&c1.pending, 0, &unsent_ack, HELLO, ipc_now_ms(), 0) == IPC_OK);
+
+  /* Hold msg_que mutex for 30ms so initial pumps see IPC_BUSY when SEED_TASK is fetched. */
+  CHECK(sem_wait(&s->msg_que.state.mutex) == 0);
+  std::thread releaser([&]() {
+    usleep(30000);
+    sem_post(&s->msg_que.state.mutex);
+  });
+  cmss_get_seed_req_t req{};
+  cmss_seed_task_t got{};
+  volatile uint8_t stop_flag = 0;
+  CHECK(cmss_client_get_seed(&c1, &req, &got, &stop_flag) == IPC_OK);
+  releaser.join();
+  CHECK(c1.pending.bytes == 0);
+  CHECK(msg_queue_try_get_msg(&s->msg_que, (char *)&up, sizeof(up), &up_len) == IPC_OK);
+  CHECK(up.cmd == ARGS_ENSURE && up.request_id == 1);
+  cmss_seed_task_free(&got);
+
+  ipc_pending_clear(&c1.pending);
+  shared_data_dtor(2, s);
+  CHECK(!munmap(s, total));
+  puts("PASS: stale ARGS ignored after config confirmed and GET_SEED drains pending before returning");
+}
 int main(int argc,char **argv) {
   CHECK(argc==3);alarm(15);std::string path=std::string(argv[2])+"/ipc-session-XXXXXX";
   CHECK(mkdtemp(path.data()));CHECK(!chdir(path.c_str()));CHECK(!mkdir("master",0700));
@@ -1047,6 +1132,7 @@ int main(int argc,char **argv) {
   else if(!strcmp(argv[1],"favor-scheduler"))favor_scheduler();
   else if(!strcmp(argv[1],"donor-bundle"))donor_bundle();
   else if(!strcmp(argv[1],"state-seeds"))state_seeds();
+  else if(!strcmp(argv[1],"stale-args"))stale_args();
   else { CHECK(!strcmp(argv[1],"limits"));limits(s); }
   shared_data_dtor(3,s);CHECK(!munmap(s,sizeof(*s)));return 0;
 }

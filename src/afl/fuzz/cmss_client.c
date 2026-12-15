@@ -136,12 +136,15 @@ static ipc_status_t receive_downlink(cmss_client_t *c) {
       ipc_pending_ack(&c->pending, 0, SEED_ENSURE, msg->request_id);
     } else if (msg->cmd == BOOTSTRAP_ACK) {
       if (msg->request_id > c->next_bootstrap_request) return fail(c, IPC_INVALID);
+      c->config_confirmed = 1;
       ipc_pending_ack(&c->pending, 0, BOOTSTRAP_ACK, msg->request_id);
     } else if (msg->cmd == SUBMIT_ACK) {
       if (msg->request_id > c->next_submit_request) return fail(c, IPC_INVALID);
+      c->config_confirmed = 1;
       ipc_pending_ack(&c->pending, 0, SUBMIT_ACK, msg->request_id);
     } else if (msg->cmd == SEED_TASK) {
       if (msg->request_id > c->next_get_seed_request) return fail(c, IPC_INVALID);
+      c->config_confirmed = 1;
       ipc_pending_ack(&c->pending, 0, SEED_TASK, msg->request_id);
       if (client_metrics_ready(c)) {
         __atomic_fetch_add(&c->shada->metrics[c->sid].msg_received, 1u, __ATOMIC_RELEASE);
@@ -149,7 +152,11 @@ static ipc_status_t receive_downlink(cmss_client_t *c) {
       status = ipc_pending_defer(&c->pending, msg);
       if (status != IPC_OK) return fail(c, status);
     } else if (msg->cmd == ARGS && msg->request_id == c->config_request) {
-      status = config_ack(c); if (status != IPC_OK) return fail(c, status);
+      if (c->config_confirmed || shared_data_bootstrap_state(c->shada) == CMSS_BOOTSTRAP_READY) {
+        c->config_confirmed = 1;
+      } else {
+        status = config_ack(c); if (status != IPC_OK) return fail(c, status);
+      }
     } else if (msg->cmd == SYNC_SEED) {
       if (client_metrics_ready(c)) {
         __atomic_fetch_add(&c->shada->metrics[c->sid].msg_received, 1u, __ATOMIC_RELEASE);
@@ -430,6 +437,26 @@ ipc_status_t cmss_client_get_seed(cmss_client_t *c, const cmss_get_seed_req_t *r
       task_out->donor_regions = dr;
       task_out->splice_donors = sp;
       task_out->donor_blob = blob;
+      /* Drain any remaining unsent one-way control frames before entering
+         fuzz_one(), so transient msg_que contention cannot age out a queued
+         frame during a long fuzzing round. */
+      while (c->pending.head[0] && c->pending.pending_ack_count == 0) {
+        if (c->failed || shared_data_failed(c->shada)) {
+          cmss_seed_task_free(task_out);
+          return fail(c, IPC_ERROR);
+        }
+        if ((stop_flag && *stop_flag) || __atomic_load_n(&c->shada->stopping, __ATOMIC_ACQUIRE)) {
+          cmss_seed_task_free(task_out);
+          return IPC_STOPPED;
+        }
+        ipc_status_t drain = ipc_pending_pump(&c->pending, c->shada, true, ipc_now_ms());
+        cmss_client_sync_metrics(c);
+        if (drain != IPC_OK) {
+          cmss_seed_task_free(task_out);
+          return fail(c, drain);
+        }
+        if (c->pending.head[0]) usleep(500);
+      }
       return IPC_OK;
     }
     if (status != IPC_EMPTY) return status;

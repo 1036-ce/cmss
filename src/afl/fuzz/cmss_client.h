@@ -30,6 +30,7 @@ typedef struct {
   ipc_pending_t pending;
   uint64_t next_request, next_bootstrap_request, next_submit_request, next_get_seed_request;
   uint64_t config_request, busy_since;
+  int config_confirmed;
   int failed;
 } cmss_client_t;
 typedef struct {

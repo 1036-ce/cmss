@@ -127,6 +127,7 @@ test-ipc: $(OUT)/checks/test-ipc $(OUT)/checks/test-ipc-session
 	$(OUT)/checks/test-ipc-session favor-scheduler $(OUT)/checks
 	$(OUT)/checks/test-ipc-session donor-bundle $(OUT)/checks
 	$(OUT)/checks/test-ipc-session state-seeds $(OUT)/checks
+	$(OUT)/checks/test-ipc-session stale-args $(OUT)/checks
 $(OUT)/checks/test-ipc: tests/instrumentation/test-ipc.c $(COMMON) $(SLAVE)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ -pthread
